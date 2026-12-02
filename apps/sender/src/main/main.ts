@@ -181,6 +181,10 @@ let infraPromise: Promise<Infra> | null = null;
 let infraPendingKey = '';
 let infraGen = 0;
 const WARM_IDLE_MS = 30 * 60_000;
+/** Se o aquecimento falhar (ex.: Cloudflare recusou por muitas tentativas), tenta de novo depois. */
+const WARM_RETRY_S = [15, 60, 120, 300, 600];
+let warmFails = 0;
+let warmRetryTimer: NodeJS.Timeout | undefined;
 let idleTimer: NodeJS.Timeout | undefined;
 let unsubHost: (() => void) | null = null;
 
@@ -239,7 +243,9 @@ async function openTunnel(cfg: TunnelConfig, inf: Infra, gen: number): Promise<T
   try {
     t = await startTunnel(cfg, port, {
       log,
-      healthCheckMs: 20_000,
+      // o link aparece assim que o túnel registra; a checagem continua por trás
+      verifyInBackground: true,
+      healthCheckMs: 60_000,
       onSpawn: (p) => {
         pid = p;
         startingPids.add(p);
@@ -259,6 +265,10 @@ async function openTunnel(cfg: TunnelConfig, inf: Infra, gen: number): Promise<T
     throw new Cancelled();
   }
   allowedOrigins = [new URL(t.publicUrl).origin, `http://127.0.0.1:${port}`];
+  void t.whenVerified.then((ok) => {
+    // tira o aviso "pode levar alguns segundos" quando o link já abre de fora
+    if (ok && infra === inf && inf.tunnel === t && currentRoomId) win?.webContents.send('tunnel:event', { type: 'verified' });
+  });
   t.onDown((reason) => {
     liveTunnels.delete(t);
     savePids();
@@ -308,6 +318,7 @@ async function shutdownInfra() {
 
 /** Sobe o túnel do Cloudflare antes de alguém clicar em "Iniciar sessão". */
 function warmUp() {
+  clearTimeout(warmRetryTimer);
   if (quitting || currentRoomId) return;
   let cfg: TunnelConfig;
   try {
@@ -319,11 +330,17 @@ function warmUp() {
   const t0 = Date.now();
   ensureInfra()
     .then((inf) => {
-      log('infra-warm', { ms: Date.now() - t0, verified: inf.tunnel?.verified });
+      warmFails = 0;
+      log('infra-warm', { ms: Date.now() - t0 });
       scheduleIdle();
     })
     .catch((e) => {
-      if (!(e instanceof Cancelled)) log('infra-warm-failed', { code: (e as TunnelError).code ?? 'ERR' });
+      if (e instanceof Cancelled) return;
+      const code = (e as TunnelError).code ?? 'ERR';
+      const wait = Math.max(WARM_RETRY_S[Math.min(warmFails, WARM_RETRY_S.length - 1)]!, code === 'RATE_LIMITED' ? 60 : 0);
+      warmFails++;
+      log('infra-warm-failed', { code, retryS: warmFails <= WARM_RETRY_S.length ? wait : null });
+      if (warmFails <= WARM_RETRY_S.length) warmRetryTimer = setTimeout(warmUp, wait * 1000);
     });
 }
 
@@ -343,6 +360,7 @@ async function startSession(): Promise<Result<SessionInfo>> {
   await endSession();
   const gen = ++sessionGen;
   clearTimeout(idleTimer);
+  clearTimeout(warmRetryTimer);
   const check = () => {
     if (gen !== sessionGen) throw new Cancelled();
   };
@@ -406,7 +424,7 @@ async function startSession(): Promise<Result<SessionInfo>> {
       msg = 'Não encontrei o cloudflared. Reinstale o app ou veja o README.';
     else if (e instanceof TunnelError && e.code === 'TIMEOUT')
       msg = 'O túnel da Cloudflare não abriu a tempo. Verifique sua internet e tente de novo.';
-    else if (e instanceof TunnelError && e.code === 'EXITED' && !e.message.includes('Cloudflare recusou'))
+    else if (e instanceof TunnelError && e.code === 'EXITED')
       msg = 'O cloudflared fechou ao abrir o túnel. Se existir um arquivo config.yml em %USERPROFILE%\\.cloudflared, renomeie-o e tente de novo.';
     log('session-start-failed', { code: (e as TunnelError).code ?? 'ERR' });
     return { ok: false, error: msg };
@@ -428,6 +446,7 @@ async function endSession() {
   focusWatcher.stop();
   if (had) log('session-ended');
   scheduleIdle();
+  if (had && !infra?.tunnel && !infraPromise) warmUp(); // túnel caiu durante a sessão: deixa outro pronto
 }
 
 

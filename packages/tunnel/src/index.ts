@@ -16,6 +16,8 @@ export interface Tunnel {
   readonly publicUrl: string;
   /** false quando o túnel subiu mas o /healthz público ainda não respondeu. */
   readonly verified: boolean;
+  /** Resolve quando a checagem de saúde termina (true = o link já abre de fora). */
+  readonly whenVerified: Promise<boolean>;
   /** PID do cloudflared (quando houver). */
   readonly pid?: number;
   onDown(cb: (reason: string) => void): void;
@@ -26,6 +28,8 @@ export interface StartOptions {
   timeoutMs?: number;
   /** Tempo máximo extra tentando /healthz pela URL pública. 0 desliga. */
   healthCheckMs?: number;
+  /** Não espera a checagem de saúde: devolve o túnel assim que ele registra (ver whenVerified). */
+  verifyInBackground?: boolean;
   /** Arquivo onde o PID do cloudflared é gravado (para limpar órfãos após crash). */
   pidFile?: string;
   /** Chamado assim que o cloudflared é iniciado (para poder matá-lo se o app fechar no meio). */
@@ -40,7 +44,7 @@ const REGISTERED_RE = /Registered tunnel connection|Connection [0-9a-f-]+ regist
 
 export class TunnelError extends Error {
   constructor(
-    public code: 'SPAWN_FAILED' | 'TIMEOUT' | 'EXITED' | 'NO_LAN_IP',
+    public code: 'SPAWN_FAILED' | 'TIMEOUT' | 'EXITED' | 'RATE_LIMITED' | 'NO_LAN_IP',
     message: string,
   ) {
     super(message);
@@ -152,7 +156,7 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
         const rateLimited = tail.some((l) => /status 429|too many requests/i.test(l));
         reject(
           new TunnelError(
-            'EXITED',
+            rateLimited ? 'RATE_LIMITED' : 'EXITED',
             rateLimited
               ? 'O Cloudflare recusou criar um link novo agora (muitas tentativas seguidas). Espere uns 10 minutos e tente de novo.'
               : `O cloudflared fechou antes de abrir o túnel (código ${code}).`,
@@ -168,17 +172,28 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
   const url = publicUrl as unknown as string;
   log('tunnel-registered', { provider: cfg.provider });
   opts.onUrl?.(url);
-  const verified = await waitHealthy(url, opts.healthCheckMs ?? 15_000, () => exited);
-  if (exited) {
-    await stop();
-    throw new TunnelError('EXITED', 'O cloudflared fechou logo depois de abrir o túnel.');
+  const t0 = Date.now();
+  let verified = false;
+  const whenVerified = waitHealthy(url, opts.healthCheckMs ?? 15_000, () => exited || stopping).then((ok) => {
+    verified = ok;
+    log(ok ? 'tunnel-verified' : 'tunnel-healthcheck-pending', { ms: Date.now() - t0 });
+    return ok;
+  });
+  if (!opts.verifyInBackground) {
+    await whenVerified;
+    if (exited) {
+      await stop();
+      throw new TunnelError('EXITED', 'O cloudflared fechou logo depois de abrir o túnel.');
+    }
   }
-  if (!verified) log('tunnel-healthcheck-pending');
 
   return {
     provider: cfg.provider,
     publicUrl: url,
-    verified,
+    get verified() {
+      return verified;
+    },
+    whenVerified,
     pid: child.pid,
     onDown: (cb) => downCbs.push(cb),
     stop,
@@ -186,7 +201,7 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
 }
 
 function staticTunnel(provider: TunnelProvider, publicUrl: string): Tunnel {
-  return { provider, publicUrl, verified: true, onDown: () => {}, stop: async () => {} };
+  return { provider, publicUrl, verified: true, whenVerified: Promise.resolve(true), onDown: () => {}, stop: async () => {} };
 }
 
 /**
@@ -228,10 +243,13 @@ export async function waitHealthy(url: string, maxMs: number, aborted: () => boo
 }
 
 const DOH = ['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve'];
+let dohTurn = 0;
 
 const defaultHealthDeps: HealthDeps = {
   async resolve(host) {
-    for (const ep of DOH) {
+    dohTurn++;
+    for (let k = 0; k < DOH.length; k++) {
+      const ep = DOH[(dohTurn + k) % DOH.length]!;
       try {
         const res = await fetch(`${ep}?name=${encodeURIComponent(host)}&type=A`, {
           headers: { accept: 'application/dns-json' },

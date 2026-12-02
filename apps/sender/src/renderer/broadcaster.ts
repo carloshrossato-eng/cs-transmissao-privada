@@ -98,6 +98,9 @@ export class Broadcaster {
   private wantedAudio: AudioChoice[] = [];
   private audioBusy = Promise.resolve();
 
+  /** O link já abre de fora (o túnel avisou depois do início). */
+  private tunnelOk = false;
+
   constructor() {
     document.addEventListener('visibilitychange', this.flush);
     this.unsubs.push(() => document.removeEventListener('visibilitychange', this.flush));
@@ -112,6 +115,10 @@ export class Broadcaster {
     this.unsubs.push(
       window.api.onTunnel((ev) => {
         if (ev.type === 'changed') this.set({ viewerUrl: ev.viewerUrl, linkChanged: true });
+        else if (ev.type === 'verified') {
+          this.tunnelOk = true;
+          this.dismiss('tunnel-verify');
+        }
         else this.fail(`O túnel caiu: ${ev.message}`);
       }),
     );
@@ -187,6 +194,7 @@ export class Broadcaster {
       return;
     }
     const token = ++this.startToken;
+    this.tunnelOk = false;
     const res = await window.api.startSession();
     if (token !== this.startToken || (this.snap.phase as Phase) !== 'starting') return; // encerrado no meio
     if (!res.ok) {
@@ -203,8 +211,8 @@ export class Broadcaster {
     }
     if (token !== this.startToken) return;
     this.set({ phase: 'waiting', viewerUrl: res.value.viewerUrl, maxViewers: res.value.maxViewers });
-    if (!res.value.verified && res.value.tunnelProvider.startsWith('cloudflare')) {
-      this.notice({ id: 'tunnel-verify', kind: 'info', text: 'O link foi criado, mas pode levar alguns segundos para abrir pela primeira vez.' });
+    if (!res.value.verified && !this.tunnelOk && res.value.tunnelProvider.startsWith('cloudflare')) {
+      this.notice({ id: 'tunnel-verify', kind: 'info', text: 'Link criado. Ele pode levar alguns segundos para abrir pela primeira vez (este aviso some quando estiver pronto).' });
     }
     this.startStats();
     void this.syncAudio();

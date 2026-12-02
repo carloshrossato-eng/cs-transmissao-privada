@@ -110,3 +110,18 @@ describe('checagem de saúde sem "envenenar" o DNS da rede', () => {
     expect(plain).toBe(1);
   });
 });
+
+describe('link na hora', () => {
+  it('verifyInBackground: devolve o túnel assim que registra, sem esperar a checagem', async () => {
+    const t0 = Date.now();
+    t = await startTunnel(cfg, 1234, { healthCheckMs: 3000, verifyInBackground: true });
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(t.verified).toBe(false);
+    await expect(t.whenVerified).resolves.toBe(false); // endereço falso: nunca fica pronto
+  });
+
+  it('Cloudflare recusando (429) vira RATE_LIMITED', async () => {
+    process.env.FAKE_MODE = 'rate-limited';
+    await expect(startTunnel(cfg, 1, { healthCheckMs: 0 })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+  });
+});

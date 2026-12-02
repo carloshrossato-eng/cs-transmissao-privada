@@ -2,6 +2,11 @@
 const mode = process.env.FAKE_MODE ?? 'ok';
 const log = (s) => process.stderr.write(`2026-12-01T00:00:00Z INF ${s}\n`);
 
+if (mode === 'rate-limited') {
+  log('Requesting new quick Tunnel on trycloudflare.com...');
+  process.stderr.write('quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed\n');
+  process.exit(1);
+}
 if (mode === 'exit') {
   log('erro simulado');
   process.exit(3);

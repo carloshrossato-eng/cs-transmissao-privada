@@ -60,6 +60,7 @@ export interface SessionInfo {
 
 export type TunnelEvent =
   | { type: 'changed'; viewerUrl: string }
+  | { type: 'verified' }
   | { type: 'failed'; message: string };
 
 export type AudioEvent = { slot: string } & (
