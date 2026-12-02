@@ -130,12 +130,20 @@ test('repetidor: quem entra depois recebe imagem logo (quadro-chave sob demanda)
   const first = await openViewer(browser);
   await expect.poll(() => viewerState(first), { timeout: 25_000 }).toBe('live');
   await first.waitForTimeout(4000);
+  await relay.perfReport(); // zera a medição
   const late = await openViewer(browser);
   const t0 = Date.now();
   await expect
     .poll(() => late.evaluate(() => (document.getElementById('video') as HTMLVideoElement).videoWidth), { timeout: 15_000 })
     .toBeGreaterThan(0);
   console.log('imagem para quem entrou depois em', Date.now() - t0, 'ms');
+  // a medição conta o pedido de quadro-chave da entrada e o quadro-chave que o codificador mandou
+  await late.waitForTimeout(500);
+  const perf: any = await relay.perfReport();
+  console.log('perf:', JSON.stringify(perf.codificador), JSON.stringify(perf.pedidosChave));
+  expect(perf.pedidosChave.entrada).toBeGreaterThan(0);
+  expect(perf.codificador.chaves).toBeGreaterThan(0);
+  expect(perf.codificador.chaveKB).toBeGreaterThan(0);
 });
 
 test('repetidor: espectador que só aceita Constrained Baseline (como o Safari) também recebe imagem', async ({ browser }) => {
@@ -239,6 +247,16 @@ test('repetidor: TV Box sem H.264 no WebRTC recebe o vídeo pelo DataChannel (se
   console.log('TV (MSE):', b);
   expect(b.t - a.t).toBeGreaterThan(2); // o vídeo anda
   expect(b.lag).toBeLessThan(0.6); // e não acumula atraso
+
+  // medição ("perf" no log): enxerga o codificador e os dois tipos de espectador
+  await relay.perfReport();
+  await tv.waitForTimeout(2000);
+  const perf: any = await relay.perfReport();
+  console.log('perf:', JSON.stringify(perf));
+  expect(perf.codificador.fps).toBeGreaterThan(10);
+  expect(perf.codificador.kbps).toBeGreaterThan(100);
+  expect(perf.espectadores.map((e: any) => e.via).sort()).toEqual(['rtp', 'tv-mse']);
+  for (const e of perf.espectadores) expect(e.kbps).toBeGreaterThan(50);
   // o áudio continua pelo WebRTC
   await expect.poll(() => tv.evaluate(() => (window as any).__viewer.tracks()[0]?.name)).toBe('Counter-Strike 2');
 

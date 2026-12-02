@@ -71,6 +71,10 @@ interface MseSink {
   dc: RTCDataChannel;
   /** Só manda a partir de um quadro-chave (no começo, após perda ou fila cheia). */
   waitingKey: boolean;
+  /** Medição (zerada a cada relatório): bytes enviados, quadros pulados, maior fila. */
+  bytes: number;
+  skips: number;
+  maxBuf: number;
 }
 /** Fila do DataChannel acima disso (~1 s de vídeo): descarta até o próximo quadro-chave. */
 const MSE_MAX_BUFFERED = 1024 * 1024;
@@ -85,6 +89,38 @@ interface Viewer {
   dc: RTCDataChannel;
   state: ViewerStatus['state'];
   retries: number;
+  /** Contadores do relatório anterior (para calcular a diferença). */
+  perfPrev?: { bytes: number; nacks: number; plis: number; rtx: number };
+}
+
+/** Por que um quadro-chave foi pedido ao codificador. */
+type KeyReason = 'entrada' | 'pli' | 'tv';
+const newPerf = () => ({
+  packets: 0,
+  bytes: 0,
+  frames: 0,
+  keys: 0,
+  keyBytes: 0,
+  asked: { entrada: 0, pli: 0, tv: 0 } as Record<KeyReason, number>,
+  sent: 0,
+});
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+/** O pacote RTP começa um quadro IDR (quadro-chave)? */
+function startsKeyFrame(p: Buffer): boolean {
+  if (p.length < 2) return false;
+  const t = p[0]! & 0x1f;
+  if (t === 5) return true;
+  if (t === 28) return (p[1]! & 0x80) !== 0 && (p[1]! & 0x1f) === 5; // FU-A, início
+  if (t === 24) {
+    // STAP-A: vários NALs (SPS, PPS, IDR) no mesmo pacote
+    for (let o = 1; o + 2 < p.length; ) {
+      const size = p.readUInt16BE(o);
+      if ((p[o + 2]! & 0x1f) === 5) return true;
+      o += 2 + size;
+    }
+  }
+  return false;
 }
 
 export interface RelayOptions {
@@ -107,6 +143,10 @@ export class Relay {
   private status: 'paused' | 'away' | null = null;
   private tracks: Array<{ index: number; name: string; active: boolean }> = [];
   private depack = new H264Depacketizer();
+  /** Medição de desempenho (zerada a cada relatório). */
+  private perf = newPerf();
+  private perfAt = Date.now();
+  private keyTs = -1;
 
   constructor(private opts: RelayOptions) {}
 
@@ -135,10 +175,12 @@ export class Relay {
         this.upVideo = { track, transceiver: tr };
         this.depack.reset();
         track.onReceiveRtp.subscribe((rtp) => {
-          if (this.upVideo?.track === track) this.onUpstreamRtp(rtp);
+          if (this.upVideo?.track !== track) return;
+          this.countUpstream(rtp);
+          this.onUpstreamRtp(rtp);
         });
         for (const v of this.viewers.values()) if (!v.mse) void v.video.sender.replaceTrack(track);
-        this.requestKeyFrame(true);
+        this.requestKeyFrame('entrada', true);
       } else {
         const idx = up.getTransceivers().filter((t) => t.kind === 'audio').indexOf(tr);
         if (idx < 0 || idx >= MAX_AUDIO_TRACKS) return;
@@ -160,10 +202,12 @@ export class Relay {
   }
 
   /** Pede um quadro-chave ao codificador (no máximo 2 por segundo). */
-  private requestKeyFrame(force = false) {
+  private requestKeyFrame(reason: KeyReason, force = false) {
+    this.perf.asked[reason]++;
     const now = Date.now();
     if (!this.upVideo || (!force && now - this.lastPli < 500)) return;
     this.lastPli = now;
+    this.perf.sent++;
     const ssrc = this.upVideo.track.ssrc;
     if (ssrc) void this.upVideo.transceiver.receiver.sendRtcpPLI(ssrc).catch(() => {});
   }
@@ -197,7 +241,7 @@ export class Relay {
     const v: Viewer = { id, label, pc, video, audio, dc, state: 'connecting', retries: old?.retries ?? 0 };
     this.viewers.set(id, v);
 
-    video.sender.onPictureLossIndication.subscribe(() => this.requestKeyFrame());
+    video.sender.onPictureLossIndication.subscribe(() => this.requestKeyFrame('pli'));
     pc.onDataChannel.subscribe((ch) => {
       if (ch.label === 'video' && this.viewers.get(id) === v) this.attachMse(v, ch);
     });
@@ -214,7 +258,7 @@ export class Relay {
       if (s === 'connected') {
         v.state = 'live';
         v.retries = 0;
-        this.requestKeyFrame(true); // quem acabou de entrar recebe imagem na hora
+        this.requestKeyFrame('entrada', true); // quem acabou de entrar recebe imagem na hora
       } else if (s === 'disconnected') v.state = 'unstable';
       else if (s === 'failed') {
         // recomeça a conexão com o mesmo espectador (algumas tentativas)
@@ -264,17 +308,17 @@ export class Relay {
   /* ---------------- vídeo pelo DataChannel (TV Box sem H.264 no WebRTC) ---------------- */
 
   private attachMse(v: Viewer, dc: RTCDataChannel) {
-    v.mse = { dc, waitingKey: true };
+    v.mse = { dc, waitingKey: true, bytes: 0, skips: 0, maxBuf: 0 };
     // o vídeo não vai mais pelo RTP (o espectador recusou essa faixa): não gasta banda à toa
     void v.video.sender.replaceTrack(null).catch(() => {});
     dc.onMessage.subscribe((m) => {
-      if (String(m) === 'key') this.requestKeyFrame();
+      if (String(m) === 'key') this.requestKeyFrame('tv');
     });
     dc.stateChanged.subscribe((s) => {
-      if (s === 'open') this.requestKeyFrame(true);
+      if (s === 'open') this.requestKeyFrame('entrada', true);
       else if ((s === 'closed' || s === 'closing') && v.mse?.dc === dc) v.mse = undefined;
     });
-    if (dc.readyState === 'open') this.requestKeyFrame(true);
+    if (dc.readyState === 'open') this.requestKeyFrame('entrada', true);
     this.opts.log('viewer-mse');
   }
 
@@ -289,29 +333,109 @@ export class Relay {
     if (!r) return;
     if (r === 'lost') {
       for (const s of sinks) s.waitingKey = true;
-      this.requestKeyFrame();
+      this.requestKeyFrame('tv');
       return;
     }
     let chunks: Buffer[] | null = null;
     for (const s of sinks) {
+      if (s.dc.bufferedAmount > s.maxBuf) s.maxBuf = s.dc.bufferedAmount;
       if (s.waitingKey && !r.key) {
-        this.requestKeyFrame();
+        s.skips++;
+        this.requestKeyFrame('tv');
         continue;
       }
       if (s.dc.bufferedAmount > MSE_MAX_BUFFERED) {
         // rede não está dando conta: pula quadros em vez de acumular atraso
+        s.skips++;
         s.waitingKey = true;
-        this.requestKeyFrame();
+        this.requestKeyFrame('tv');
         continue;
       }
       s.waitingKey = false;
       chunks ??= encodeFrameChunks(r.timestamp, r.key, toAvcc(r.nals)).map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength));
       try {
-        for (const c of chunks) s.dc.send(c);
+        for (const c of chunks) {
+          s.dc.send(c);
+          s.bytes += c.byteLength;
+        }
       } catch {
         s.waitingKey = true;
       }
     }
+  }
+
+  /* ---------------- medição de desempenho ---------------- */
+
+  /** Conta o que o codificador entrega: taxa, quadros e quadros-chave (e o tamanho deles). */
+  private countUpstream(rtp: { header: { timestamp: number; marker: boolean }; payload: Buffer }) {
+    const p = this.perf;
+    p.packets++;
+    p.bytes += rtp.payload.length;
+    if (rtp.header.marker) p.frames++;
+    if (rtp.header.timestamp !== this.keyTs && startsKeyFrame(rtp.payload)) {
+      this.keyTs = rtp.header.timestamp;
+      p.keys++;
+    }
+    if (rtp.header.timestamp === this.keyTs) p.keyBytes += rtp.payload.length;
+  }
+
+  /**
+   * Resumo desde o último relatório: o que chega do codificador, quantos quadros-chave
+   * foram pedidos (e por quê) e, por espectador, taxa, perda, atraso e reenvios.
+   */
+  async perfReport(): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    const dt = Math.max(0.001, (now - this.perfAt) / 1000);
+    this.perfAt = now;
+    const c = this.perf;
+    this.perf = newPerf();
+    const viewers: Array<Record<string, unknown>> = [];
+    for (const v of this.viewers.values()) {
+      const base = { n: Number(v.label.replace(/\D/g, '')) || v.label, state: v.state };
+      if (v.mse) {
+        const m = v.mse;
+        viewers.push({ ...base, via: 'tv-mse', kbps: Math.round((m.bytes * 8) / dt / 1000), pulados: m.skips, filaKB: Math.round(m.maxBuf / 1024), ...(await pathOf(v)) });
+        m.bytes = 0;
+        m.skips = 0;
+        m.maxBuf = 0;
+        continue;
+      }
+      let out: any;
+      let rem: any;
+      try {
+        for (const s of (await v.video.sender.getStats()).values()) {
+          if (s.type === 'outbound-rtp') out = s;
+          else if (s.type === 'remote-inbound-rtp') rem = s;
+        }
+      } catch {
+        /* espectador saindo */
+      }
+      const cur = { bytes: out?.bytesSent ?? 0, nacks: out?.nackCount ?? 0, plis: out?.pliCount ?? 0, rtx: out?.retransmittedPacketsSent ?? 0 };
+      const prev = v.perfPrev ?? { bytes: 0, nacks: 0, plis: 0, rtx: 0 };
+      v.perfPrev = cur;
+      viewers.push({
+        ...base,
+        via: 'rtp',
+        kbps: Math.round(((cur.bytes - prev.bytes) * 8) / dt / 1000),
+        perdaPct: typeof rem?.fractionLost === 'number' ? round1(rem.fractionLost * 100) : null,
+        rttMs: typeof rem?.roundTripTime === 'number' ? Math.round(rem.roundTripTime * 1000) : null,
+        nacks: cur.nacks - prev.nacks,
+        reenvios: cur.rtx - prev.rtx,
+        plis: cur.plis - prev.plis,
+        ...(await pathOf(v)),
+      });
+    }
+    return {
+      s: Math.round(dt),
+      codificador: {
+        kbps: Math.round((c.bytes * 8) / dt / 1000),
+        fps: round1(c.frames / dt),
+        chaves: c.keys,
+        chaveKB: c.keys ? Math.round(c.keyBytes / c.keys / 1024) : 0,
+      },
+      pedidosChave: { ...c.asked, enviados: c.sent },
+      espectadores: viewers,
+    };
   }
 
   /* ---------------- controle (DataChannel) ---------------- */
@@ -355,6 +479,21 @@ export class Relay {
     this.up = null;
     this.upVideo = null;
     this.publish();
+  }
+}
+
+/** Caminho da conexão do espectador: direto (host/srflx) ou pelo servidor TURN (relay). */
+async function pathOf(v: Viewer): Promise<{ via_rede?: string }> {
+  try {
+    const rep = await v.pc.getStats();
+    let pair: any;
+    for (const s of rep.values() as Iterable<any>) {
+      if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') pair = s;
+    }
+    const local: any = pair && rep.get(pair.localCandidateId);
+    return local?.candidateType ? { via_rede: local.candidateType } : {};
+  } catch {
+    return {};
   }
 }
 

@@ -11,7 +11,8 @@ import {
   Tray,
   Menu,
 } from 'electron';
-import { constants as osConstants, setPriority } from 'node:os';
+import { constants as osConstants, cpus, setPriority } from 'node:os';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import path from 'node:path';
 import { existsSync, appendFileSync, statSync, renameSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -81,6 +82,44 @@ function log(event: string, data?: Record<string, unknown>) {
   }
   if (!app.isPackaged) process.stdout.write(line);
 }
+/* ---------------- Medição de desempenho (linha "perf" a cada 10 s durante a transmissão) ---------------- */
+
+const PERF_MS = 10_000;
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+let perfTimer: NodeJS.Timeout | undefined;
+const PROC_NAMES: Record<string, string> = { Browser: 'principal', Tab: 'tela', GPU: 'gpu' };
+
+function startPerf(r: Relay) {
+  stopPerf();
+  app.getAppMetrics(); // a 1ª leitura de CPU sempre vem zerada
+  loopDelay.reset();
+  loopDelay.enable();
+  log('perf-start', { nucleos: cpus().length, intervaloS: PERF_MS / 1000 });
+  perfTimer = setInterval(() => {
+    // CPU em % de UM núcleo (100 = um núcleo inteiro), somada por tipo de processo
+    const cpu: Record<string, number> = {};
+    for (const m of app.getAppMetrics()) {
+      const k = PROC_NAMES[m.type] ?? 'outros';
+      cpu[k] = Math.round(((cpu[k] ?? 0) + m.cpu.percentCPUUsage) * 10) / 10;
+    }
+    // atraso do processo principal (onde o repetidor roda): alto = repasse engasgando
+    const atrasoMs = { p99: Math.round(loopDelay.percentile(99) / 1e5) / 10, max: Math.round(loopDelay.max / 1e5) / 10 };
+    loopDelay.reset();
+    void r
+      .perfReport()
+      .then((rep) => {
+        if (relay === r) log('perf', { cpu, atrasoMs, ...rep });
+      })
+      .catch(() => {});
+  }, PERF_MS);
+}
+
+function stopPerf() {
+  clearInterval(perfTimer);
+  perfTimer = undefined;
+  loopDelay.disable();
+}
+
 process.on('uncaughtException', (e) => log('uncaught', { message: e.message }));
 process.on('unhandledRejection', (e) => log('unhandled-rejection', { message: String((e as Error)?.message ?? e) }));
 
@@ -379,7 +418,8 @@ async function startSession(): Promise<Result<SessionInfo>> {
       log,
     });
     relay = r;
-    unsubHost = sig.onHostMessage((m) => {
+    startPerf(r);
+    unsubHost =sig.onHostMessage((m) => {
       if (m.type === 'peer-joined') void r.addViewer(m.viewerId).catch((e) => log('viewer-add-error', { message: String(e?.message ?? e) }));
       else if (m.type === 'peer-left') r.removeViewer(m.viewerId);
       else if (m.type === 'answer') void r.onAnswer(m.viewerId, m.sdp);
@@ -436,6 +476,7 @@ async function endSession() {
   sessionGen++; // cancela qualquer início ainda em andamento
   const r = relay;
   relay = null;
+  stopPerf();
   await r?.close().catch(() => {});
   unsubHost?.();
   unsubHost = null;
