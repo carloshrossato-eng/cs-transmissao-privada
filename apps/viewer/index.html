@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="format-detection" content="telephone=no" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Assistindo partida</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <main id="stage" class="stage">
+      <video id="video" autoplay playsinline muted></video>
+      <div id="audios" hidden></div>
+
+      <div id="overlay" class="overlay" role="status" aria-live="polite">
+        <div class="overlay-card">
+          <div id="overlay-icon" class="overlay-icon"></div>
+          <h1 id="overlay-title">Conectando…</h1>
+          <p id="overlay-text">Abrindo a transmissão.</p>
+          <button id="retry" class="btn btn-primary" hidden>Tentar novamente</button>
+        </div>
+      </div>
+
+      <button id="unmute" class="btn btn-primary unmute" hidden>
+        <span data-icon="volume-x"></span> Ativar som
+      </button>
+
+      <aside id="stats" class="stats mono" hidden aria-label="Estatísticas da conexão"></aside>
+
+      <aside id="tracks" class="panel" hidden aria-label="Faixas de áudio">
+        <h2>Faixas de áudio</h2>
+        <p class="panel-hint">Escolha o que ouvir. Cada faixa é um programa do transmissor.</p>
+        <div id="track-list"></div>
+      </aside>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <div id="bar" class="bar">
+        <span id="state" class="badge"><span class="dot"></span><span id="state-text">Conectando</span></span>
+        <span id="viewers" class="badge" title="Pessoas assistindo" hidden><span data-icon="users"></span><span id="viewers-text"></span></span>
+        <span id="quality" class="quality mono"></span>
+        <span class="spacer"></span>
+        <button id="mute" class="btn btn-icon" aria-label="Ativar som" title="Som (M)"><span data-icon="volume-x"></span></button>
+        <input id="volume" class="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume geral" />
+        <button id="tracks-btn" class="btn btn-icon" aria-label="Faixas de áudio" title="Faixas de áudio (A)" hidden><span data-icon="layers"></span></button>
+        <button id="stats-btn" class="btn btn-icon" aria-label="Estatísticas" title="Estatísticas (S)"><span data-icon="activity"></span></button>
+        <button id="fs" class="btn btn-icon" aria-label="Tela cheia" title="Tela cheia (F)"><span data-icon="maximize"></span></button>
+      </div>
+    </main>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

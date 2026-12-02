@@ -1,0 +1,8 @@
+node_modules/
+dist/
+release/
+vendor/
+test-results/
+playwright-report/
+apps/audio-helper/target/
+*.log

@@ -1,0 +1,295 @@
+import {
+  RTCPeerConnection,
+  RTCRtpCodecParameters,
+  useAbsSendTime,
+  useFIR,
+  useNACK,
+  usePLI,
+  useSdesMid,
+  useTransportWideCC,
+  useTWCC,
+  setTrackSourceCodecs,
+  type MediaStreamTrack,
+  type RTCDataChannel,
+  type RTCRtpTransceiver,
+} from 'werift';
+import { MAX_AUDIO_TRACKS, type AudioTrackInfo, type ControlMessage, type HostToServer, type IceServer } from '@cs/protocol';
+
+/**
+ * Repetidor local (SFU): o vídeo é codificado UMA vez pelo navegador do app e chega aqui
+ * por uma conexão de loopback. Daqui, os pacotes já codificados são copiados para cada
+ * espectador — sem codificar de novo. Pedidos de quadro-chave dos espectadores são
+ * encaminhados ao codificador; perdas são retransmitidas a partir de um histórico curto.
+ */
+
+/**
+ * Perfis H.264: o app codifica em Baseline (42001f), o perfil que o codificador da placa
+ * de vídeo (NVENC/AMF/Quick Sync via Media Foundation) usa no Chromium. Aos espectadores
+ * anunciamos Baseline e também Constrained Baseline (42e01f, o único que alguns navegadores
+ * como o Safari aceitam) — é o mesmo fluxo de vídeo, decodificável dos dois jeitos.
+ */
+const BASELINE = '42001f';
+const CONSTRAINED_BASELINE = '42e01f';
+
+const h264 = (profile: string) =>
+  new RTCRtpCodecParameters({
+    mimeType: 'video/H264',
+    clockRate: 90000,
+    rtcpFeedback: [useNACK(), usePLI(), useFIR(), useTWCC()],
+    parameters: `level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=${profile}`,
+  });
+
+const codecs = (profiles: string[]) => ({
+  video: profiles.map(h264),
+  audio: [
+    new RTCRtpCodecParameters({
+      mimeType: 'audio/opus',
+      clockRate: 48000,
+      channels: 2,
+      parameters: 'minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1',
+    }),
+  ],
+});
+const headerExtensions = () => ({
+  video: [useSdesMid(), useAbsSendTime(), useTransportWideCC()],
+  audio: [useSdesMid()],
+});
+
+export interface ViewerStatus {
+  id: string;
+  label: string;
+  state: 'connecting' | 'live' | 'unstable' | 'reconnecting';
+}
+
+interface Viewer {
+  id: string;
+  label: string;
+  pc: RTCPeerConnection;
+  video: RTCRtpTransceiver;
+  audio: RTCRtpTransceiver[];
+  dc: RTCDataChannel;
+  state: ViewerStatus['state'];
+  retries: number;
+}
+
+export interface RelayOptions {
+  getIceServers: () => IceServer[];
+  relayOnly: () => boolean;
+  /** Envia sinalização ao espectador (via servidor de sinalização). */
+  signal: (msg: HostToServer) => void;
+  onViewers: (list: ViewerStatus[]) => void;
+  log: (event: string, data?: Record<string, unknown>) => void;
+}
+
+export class Relay {
+  private up: RTCPeerConnection | null = null;
+  private upVideo: { track: MediaStreamTrack; transceiver: RTCRtpTransceiver } | null = null;
+  private upAudio: Array<MediaStreamTrack | null> = Array(MAX_AUDIO_TRACKS).fill(null);
+  private viewers = new Map<string, Viewer>();
+  private seq = 0;
+  private lastPli = 0;
+  /** Último estado de controle (para quem entra depois). */
+  private status: 'paused' | 'away' | null = null;
+  private tracks: Array<{ index: number; name: string; active: boolean }> = [];
+
+  constructor(private opts: RelayOptions) {}
+
+  /* ---------------- entrada: navegador do app → repetidor (loopback) ---------------- */
+
+  /** Recebe a oferta do navegador do app e devolve a resposta SDP. */
+  async connectUpstream(offerSdp: string, targetKbps: number, maxKbps: number): Promise<string> {
+    await this.up?.close().catch(() => {});
+    this.upVideo = null;
+    this.upAudio = Array(MAX_AUDIO_TRACKS).fill(null);
+    const up = new RTCPeerConnection({
+      codecs: codecs([BASELINE]),
+      headerExtensions: headerExtensions(),
+      iceServers: [],
+      iceUseDefaultStunServer: false,
+      iceUseIpv6: false,
+      iceAdditionalHostAddresses: ['127.0.0.1'],
+    });
+    this.up = up;
+    up.onTrack.subscribe((track) => {
+      const tr = up.getTransceivers().find((t) => t.receiver.tracks.includes(track));
+      if (!tr) return;
+      if (track.kind === 'video') {
+        // a mesma faixa pode ir como Baseline ou Constrained Baseline (mesmo fluxo de vídeo)
+        setTrackSourceCodecs(track, [h264(BASELINE), h264(CONSTRAINED_BASELINE)]);
+        this.upVideo = { track, transceiver: tr };
+        for (const v of this.viewers.values()) void v.video.sender.replaceTrack(track);
+        this.requestKeyFrame(true);
+      } else {
+        const idx = up.getTransceivers().filter((t) => t.kind === 'audio').indexOf(tr);
+        if (idx < 0 || idx >= MAX_AUDIO_TRACKS) return;
+        this.upAudio[idx] = track;
+        for (const v of this.viewers.values()) void v.audio[idx]?.sender.replaceTrack(track);
+      }
+    });
+    await up.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+    await up.setLocalDescription(await up.createAnswer());
+    await waitGathering(up);
+    // Loopback não tem limite de banda: pede ao codificador que já comece na taxa-alvo.
+    const sdp = up.localDescription!.sdp.replace(
+      /a=fmtp:(\d+) (.*packetization-mode=1.*)/g,
+      (_l, pt: string, params: string) =>
+        `a=fmtp:${pt} ${params};x-google-start-bitrate=${targetKbps};x-google-min-bitrate=${Math.round(targetKbps * 0.6)};x-google-max-bitrate=${maxKbps}`,
+    );
+    this.opts.log('relay-upstream');
+    return sdp;
+  }
+
+  /** Pede um quadro-chave ao codificador (no máximo 2 por segundo). */
+  private requestKeyFrame(force = false) {
+    const now = Date.now();
+    if (!this.upVideo || (!force && now - this.lastPli < 500)) return;
+    this.lastPli = now;
+    const ssrc = this.upVideo.track.ssrc;
+    if (ssrc) void this.upVideo.transceiver.receiver.sendRtcpPLI(ssrc).catch(() => {});
+  }
+
+  /* ---------------- saída: repetidor → cada espectador ---------------- */
+
+  async addViewer(id: string) {
+    const old = this.viewers.get(id);
+    const label = old?.label ?? `Espectador ${++this.seq}`;
+    if (old) this.closeViewer(old, false);
+    const pc = new RTCPeerConnection({
+      codecs: codecs([BASELINE, CONSTRAINED_BASELINE]),
+      headerExtensions: headerExtensions(),
+      iceServers: this.opts.getIceServers() as any,
+      iceTransportPolicy: this.opts.relayOnly() ? 'relay' : 'all',
+      iceUseIpv6: false,
+      // repasse direto: nada de segurar pacotes no repetidor
+      bandwidthEstimator: 'none',
+      retransmissionHistory: { durationMs: 1500, maxPackets: 4096, maxBytes: 4 * 1024 * 1024, minRetransmitIntervalMs: 30 },
+    });
+    const video = pc.addTransceiver('video', { direction: 'sendonly' });
+    if (this.upVideo) await video.sender.replaceTrack(this.upVideo.track);
+    const audio: RTCRtpTransceiver[] = [];
+    for (let i = 0; i < MAX_AUDIO_TRACKS; i++) {
+      const t = pc.addTransceiver('audio', { direction: 'sendonly' });
+      const src = this.upAudio[i];
+      if (src) await t.sender.replaceTrack(src);
+      audio.push(t);
+    }
+    const dc = pc.createDataChannel('control', { ordered: true });
+    const v: Viewer = { id, label, pc, video, audio, dc, state: 'connecting', retries: old?.retries ?? 0 };
+    this.viewers.set(id, v);
+
+    video.sender.onPictureLossIndication.subscribe(() => this.requestKeyFrame());
+    dc.stateChanged.subscribe((s) => {
+      if (s !== 'open') return;
+      if (this.status) this.sendTo(v, { type: this.status });
+      this.sendTracks(v);
+    });
+    pc.onIceCandidate.subscribe((c) => {
+      this.opts.signal({ type: 'ice', viewerId: id, candidate: c ? { candidate: c.candidate, sdpMid: c.sdpMid ?? null, sdpMLineIndex: c.sdpMLineIndex ?? null } : null });
+    });
+    pc.connectionStateChange.subscribe((s) => {
+      if (this.viewers.get(id) !== v) return;
+      if (s === 'connected') {
+        v.state = 'live';
+        v.retries = 0;
+        this.requestKeyFrame(true); // quem acabou de entrar recebe imagem na hora
+      } else if (s === 'disconnected') v.state = 'unstable';
+      else if (s === 'failed') {
+        // recomeça a conexão com o mesmo espectador (algumas tentativas)
+        if (v.retries++ < 3) {
+          v.state = 'reconnecting';
+          void this.addViewer(id);
+        } else {
+          this.opts.log('viewer-failed');
+          this.closeViewer(v);
+        }
+      }
+      this.publish();
+    });
+    await pc.setLocalDescription(await pc.createOffer());
+    this.opts.signal({ type: 'offer', viewerId: id, sdp: pc.localDescription!.sdp });
+    this.publish();
+  }
+
+  async onAnswer(id: string, sdp: string) {
+    const v = this.viewers.get(id);
+    if (!v) return;
+    await v.pc.setRemoteDescription({ type: 'answer', sdp }).catch((e) => this.opts.log('viewer-answer-error', { message: String(e?.message ?? e) }));
+  }
+
+  async onIce(id: string, candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null } | null) {
+    const v = this.viewers.get(id);
+    if (!v || !candidate) return;
+    await v.pc.addIceCandidate(candidate as any).catch(() => {});
+  }
+
+  removeViewer(id: string) {
+    const v = this.viewers.get(id);
+    if (v) this.closeViewer(v);
+  }
+
+  private closeViewer(v: Viewer, publish = true) {
+    if (this.viewers.get(v.id) === v) this.viewers.delete(v.id);
+    void v.pc.close().catch(() => {});
+    if (publish) this.publish();
+  }
+
+  private publish() {
+    this.opts.onViewers([...this.viewers.values()].map((v) => ({ id: v.id, label: v.label, state: v.state })));
+  }
+
+  /* ---------------- controle (DataChannel) ---------------- */
+
+  control(msg: ControlMessage) {
+    if (msg.type === 'paused' || msg.type === 'away') this.status = msg.type;
+    else if (msg.type === 'resumed' || msg.type === 'back') this.status = null;
+    for (const v of this.viewers.values()) this.sendTo(v, msg);
+  }
+
+  setTracks(tracks: Array<{ index: number; name: string; active: boolean }>) {
+    this.tracks = tracks.filter((t) => t.index >= 0 && t.index < MAX_AUDIO_TRACKS).slice(0, MAX_AUDIO_TRACKS);
+    for (const v of this.viewers.values()) this.sendTracks(v);
+  }
+
+  private sendTracks(v: Viewer) {
+    const tracks: AudioTrackInfo[] = this.tracks.flatMap((t) => {
+      const mid = v.audio[t.index]?.mid;
+      return mid ? [{ mid, name: t.name.slice(0, 80), active: t.active }] : [];
+    });
+    this.sendTo(v, { type: 'tracks', tracks });
+  }
+
+  private sendTo(v: Viewer, msg: ControlMessage) {
+    if (v.dc.readyState === 'open') v.dc.send(JSON.stringify(msg));
+  }
+
+  get viewerCount() {
+    return this.viewers.size;
+  }
+
+  async close() {
+    for (const v of this.viewers.values()) {
+      this.sendTo(v, { type: 'ending' });
+      void v.pc.close().catch(() => {});
+    }
+    this.viewers.clear();
+    this.status = null;
+    this.tracks = [];
+    await this.up?.close().catch(() => {});
+    this.up = null;
+    this.upVideo = null;
+    this.publish();
+  }
+}
+
+function waitGathering(pc: RTCPeerConnection, timeoutMs = 3000): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, timeoutMs);
+    pc.iceGatheringStateChange.subscribe((s) => {
+      if (s === 'complete') {
+        clearTimeout(t);
+        resolve();
+      }
+    });
+  });
+}

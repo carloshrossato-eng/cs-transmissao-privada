@@ -1,0 +1,31 @@
+﻿[package]
+name = "audio-helper"
+version = "0.1.0"
+edition = "2021"
+description = "Captura o audio de UM processo (Windows Process Loopback) e escreve PCM s16le 48 kHz estereo no stdout."
+license = "MIT"
+
+[dependencies]
+windows-core = "0.58"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "implement",
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Security",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

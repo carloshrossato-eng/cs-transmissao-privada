@@ -1,0 +1,176 @@
+/** Helpers WebRTC puros (testáveis sem navegador). */
+
+export interface CodecLike {
+  mimeType: string;
+  sdpFmtpLine?: string;
+  clockRate?: number;
+}
+
+/** Ordena codecs com H.264 primeiro (High/Main antes de Baseline), mantendo os demais como fallback. */
+export function sortCodecsH264First<T extends CodecLike>(codecs: T[]): T[] {
+  const rank = (c: T) => {
+    const mime = c.mimeType.toLowerCase();
+    if (mime === 'video/h264') {
+      const fmtp = c.sdpFmtpLine ?? '';
+      const packetization = /packetization-mode=1/.test(fmtp) ? 0 : 1;
+      return 0 + packetization;
+    }
+    if (mime === 'video/vp8') return 10;
+    if (mime === 'video/vp9') return 11;
+    if (mime === 'video/av1') return 12;
+    if (/rtx|red|ulpfec|flexfec/.test(mime)) return 50;
+    return 20;
+  };
+  return codecs
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i)
+    .map((x) => x.c);
+}
+
+export interface EncodingTarget {
+  maxBitrateKbps: number;
+  maxFps: number;
+  degradation?: 'balanced' | 'maintain-framerate' | 'maintain-resolution';
+}
+
+/** Aplica limites de bitrate/FPS em RTCRtpSendParameters (objeto mutável). */
+export function applyEncodingTarget<P extends { encodings: Array<Record<string, unknown>>; degradationPreference?: string }>(
+  params: P,
+  target: EncodingTarget,
+): P {
+  if (!params.encodings.length) params.encodings.push({});
+  for (const enc of params.encodings) {
+    enc.maxBitrate = Math.round(target.maxBitrateKbps * 1000);
+    enc.maxFramerate = target.maxFps;
+    enc.scaleResolutionDownBy = 1;
+    enc.priority = 'high';
+    enc.networkPriority = 'high';
+  }
+  // 'balanced': se a rede apertar, reduz um pouco a resolução E o FPS, em vez de derrubar
+  // só o FPS (o que deixava a imagem "travando" em jogo rápido).
+  params.degradationPreference = target.degradation ?? 'balanced';
+  return params;
+}
+
+export type ConnectionKind = 'direct' | 'relay' | 'unknown';
+
+export interface StatsSample {
+  timestamp: number;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  packetsLost: number;
+  lossPercent: number;
+  rttMs: number | null;
+  connection: ConnectionKind;
+  /** Só no envio. */
+  encoderImplementation?: string;
+  powerEfficientEncoder?: boolean;
+  qualityLimitationReason?: string;
+  /** Só no envio de áudio/recebimento. */
+  bytes: number;
+  packets: number;
+}
+
+type AnyStats = Record<string, any>;
+
+function toArray(report: Iterable<AnyStats> | Map<string, AnyStats> | { forEach: Function }): AnyStats[] {
+  const out: AnyStats[] = [];
+  (report as any).forEach((s: AnyStats) => out.push(s));
+  return out;
+}
+
+export function connectionKind(stats: AnyStats[]): ConnectionKind {
+  const byId = new Map(stats.map((s) => [s.id, s]));
+  const transport = stats.find((s) => s.type === 'transport' && s.selectedCandidatePairId);
+  const pair =
+    (transport && byId.get(transport.selectedCandidatePairId)) ??
+    stats.find((s) => s.type === 'candidate-pair' && s.state === 'succeeded' && (s.nominated || s.selected));
+  if (!pair) return 'unknown';
+  const local = byId.get(pair.localCandidateId);
+  const remote = byId.get(pair.remoteCandidateId);
+  if (!local || !remote) return 'unknown';
+  return local.candidateType === 'relay' || remote.candidateType === 'relay' ? 'relay' : 'direct';
+}
+
+function rttOf(stats: AnyStats[]): number | null {
+  const byId = new Map(stats.map((s) => [s.id, s]));
+  const transport = stats.find((s) => s.type === 'transport' && s.selectedCandidatePairId);
+  const pair =
+    (transport && byId.get(transport.selectedCandidatePairId)) ??
+    stats.find((s) => s.type === 'candidate-pair' && s.state === 'succeeded' && s.nominated);
+  const rtt = pair?.currentRoundTripTime;
+  return typeof rtt === 'number' ? Math.round(rtt * 1000) : null;
+}
+
+/**
+ * Extrai uma amostra de estatísticas de vídeo. `direction` = 'out' (transmissor) ou 'in' (espectador).
+ * `prev` é a amostra anterior para calcular bitrate.
+ */
+export function sampleVideoStats(
+  report: Iterable<AnyStats> | Map<string, AnyStats>,
+  direction: 'out' | 'in',
+  prev: StatsSample | null,
+): StatsSample | null {
+  const stats = toArray(report);
+  const rtpType = direction === 'out' ? 'outbound-rtp' : 'inbound-rtp';
+  const rtp = stats.find((s) => s.type === rtpType && (s.kind === 'video' || s.mediaType === 'video'));
+  if (!rtp) return null;
+
+  const bytes: number = (direction === 'out' ? rtp.bytesSent : rtp.bytesReceived) ?? 0;
+  const packets: number = (direction === 'out' ? rtp.packetsSent : rtp.packetsReceived) ?? 0;
+  const ts: number = rtp.timestamp ?? Date.now();
+  let bitrateKbps = 0;
+  if (prev && ts > prev.timestamp && bytes >= prev.bytes) {
+    bitrateKbps = Math.round(((bytes - prev.bytes) * 8) / (ts - prev.timestamp));
+  }
+
+  let packetsLost = 0;
+  if (direction === 'in') packetsLost = rtp.packetsLost ?? 0;
+  else {
+    const remoteIn = stats.find((s) => s.type === 'remote-inbound-rtp' && s.kind === 'video');
+    packetsLost = remoteIn?.packetsLost ?? 0;
+  }
+  const lossPercent = packets + packetsLost > 0 ? Math.round((packetsLost / (packets + packetsLost)) * 1000) / 10 : 0;
+
+  let rttMs = rttOf(stats);
+  if (rttMs === null && direction === 'out') {
+    const remoteIn = stats.find((s) => s.type === 'remote-inbound-rtp' && s.kind === 'video');
+    if (typeof remoteIn?.roundTripTime === 'number') rttMs = Math.round(remoteIn.roundTripTime * 1000);
+  }
+
+  return {
+    timestamp: ts,
+    width: rtp.frameWidth ?? 0,
+    height: rtp.frameHeight ?? 0,
+    fps: Math.round(rtp.framesPerSecond ?? 0),
+    bitrateKbps,
+    packetsLost,
+    lossPercent,
+    rttMs,
+    connection: connectionKind(stats),
+    encoderImplementation: direction === 'out' ? rtp.encoderImplementation : undefined,
+    powerEfficientEncoder: direction === 'out' ? rtp.powerEfficientEncoder : undefined,
+    qualityLimitationReason: direction === 'out' ? rtp.qualityLimitationReason : undefined,
+    bytes,
+    packets,
+  };
+}
+
+/** Heurística: encoder por hardware? Usa powerEfficientEncoder e, se ausente, o nome da implementação. */
+export function isHardwareEncoder(sample: Pick<StatsSample, 'powerEfficientEncoder' | 'encoderImplementation'>): boolean | null {
+  if (typeof sample.powerEfficientEncoder === 'boolean') return sample.powerEfficientEncoder;
+  const impl = sample.encoderImplementation ?? '';
+  if (!impl) return null;
+  if (/MediaFoundation|NVENC|AMF|QuickSync|D3D|ExternalEncoder|VideoEncodeAccelerator/i.test(impl)) return true;
+  if (/OpenH264|libvpx|libaom|SimulcastEncoderAdapter \(libvpx/i.test(impl)) return false;
+  return null;
+}
+
+/** Formata a qualidade efetiva, ex.: "1920×1080 · 30 fps · 5,8 Mbps". */
+export function formatQuality(s: Pick<StatsSample, 'width' | 'height' | 'fps' | 'bitrateKbps'>): string {
+  if (!s.width) return '—';
+  const mbps = (s.bitrateKbps / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1, minimumFractionDigits: 1 });
+  return `${s.width}×${s.height} · ${s.fps} fps · ${mbps} Mbps`;
+}

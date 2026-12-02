@@ -1,0 +1,92 @@
+{
+  "name": "cs-transmissao-privada",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Transmissão privada do Counter-Strike 2 para um amigo, P2P via WebRTC, sem servidor hospedado.",
+  "type": "module",
+  "main": "dist/main/main.cjs",
+  "license": "MIT",
+  "scripts": {
+    "build:viewer": "vite build --config apps/viewer/vite.config.ts",
+    "build:renderer": "vite build --config apps/sender/vite.config.ts",
+    "build:main": "node scripts/build-main.mjs",
+    "build:audio": "cargo build --release --manifest-path apps/audio-helper/Cargo.toml",
+    "build": "npm run build:viewer && npm run build:renderer && npm run build:main && npm run build:audio",
+    "start": "npm run build && electron .",
+    "dev:viewer-server": "node scripts/dev-viewer-server.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "e2e": "npm run build:viewer && playwright test",
+    "vendor:cloudflared": "node scripts/vendor-cloudflared.mjs",
+    "dist": "npm run build && npm run vendor:cloudflared && electron-builder --win"
+  },
+  "dependencies": {
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "werift": "^0.29.2",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electron/fuses": "^2.1.3",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@types/ws": "^8.5.13",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  },
+  "build": {
+    "appId": "local.cs-transmissao-privada",
+    "productName": "CS Transmissão Privada",
+    "directories": {
+      "output": "release"
+    },
+    "afterPack": "scripts/after-pack.cjs",
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor/cloudflared.exe",
+        "to": "bin/cloudflared.exe"
+      },
+      {
+        "from": "apps/audio-helper/target/release/audio-helper.exe",
+        "to": "bin/audio-helper.exe"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "CS Transmissão Privada",
+      "runAfterFinish": true,
+      "artifactName": "Instalar_CS_Transmissao_Privada.exe"
+    },
+    "portable": {
+      "artifactName": "CS_Transmissao_Privada_Portatil.exe"
+    }
+  },
+  "allowScripts": {
+    "electron@45.5.0": true,
+    "esbuild@0.28.2": true,
+    "electron-winstaller": false
+  }
+}

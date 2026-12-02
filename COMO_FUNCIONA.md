@@ -1,0 +1,140 @@
+# CS Transmissão Privada: como funciona
+
+## O que é
+
+Um app para Windows que transmite o Counter-Strike 2 ao vivo para **até 5 amigos**. Eles assistem pelo navegador, no PC ou no celular, por um link privado. Não instalam nada e não precisam de conta.
+
+- Vídeo em **1080p a 30 FPS** (dá para mudar para 60 FPS ou 720p).
+- Codificação pela **placa de vídeo** (NVENC na sua RTX).
+- **Só o jogo:** a imagem só é enviada quando o CS2 está na tela. Se você der alt-tab, os amigos veem "Fora do jogo" e nada da sua área de trabalho.
+- **Áudio por programa:** você escolhe de quais programas vai o som (até 4, ex.: só o CS2), e quem assiste escolhe o que ouvir e o volume de cada um.
+- **Sem servidor contratado**, sem mensalidade e sem cadastro.
+
+## Leveza (para não pesar no jogo)
+
+- **Uma codificação por espectador, na GPU.** Não há gravação extra rodando em segundo plano (o replay e os clipes foram removidos por pesarem demais).
+- **Fora do jogo, nada é codificado:** com "Só o jogo", ao sair do CS o envio de vídeo para.
+- **Prioridade baixa no Windows:** o app, o túnel e os componentes de áudio rodam "abaixo do normal", então o CS2 sempre tem preferência na CPU.
+- **App minimizado não redesenha a tela,** e as estatísticas são lidas a cada 2 s.
+- **Cada espectador a mais custa uma codificação na GPU e ~8 Mbps de upload** (em 1080p30). Se perder FPS com vários amigos, use 720p · 30 FPS.
+
+## Por que capturar o monitor e não a janela do CS
+
+O CS2 roda protegido pelo anti-cheat, e o Windows não deixa outros programas capturarem só a janela dele. Por isso o app captura o **monitor** e usa o modo **Só o jogo**: ele observa qual janela está em primeiro plano (como a barra de tarefas faz) e só envia imagem quando é o CS2. Com o jogo em **Tela cheia em janela**, o monitor mostra exatamente o jogo.
+## Como é "hospedado"
+
+Não existe servidor na internet rodando o app. Tudo roda no **seu PC**, e só um pedaço pequeno sai para a internet por um túnel temporário.
+
+```
+        SEU PC (Windows)                                    PC/CELULAR DO AMIGO
+┌──────────────────────────────────┐                     ┌─────────────────────────┐
+│ App CS Transmissão Privada       │                     │ Navegador               │
+│                                  │                     │ (Chrome/Edge/Safari/    │
+│  1. Captura a tela (WGC)         │   VÍDEO + ÁUDIO     │  Firefox)               │
+│  2. Codifica na GPU (NVENC)      │ ══════════════════▶ │                         │
+│  3. Captura só o áudio do CS2    │  direto, P2P,       │  Toca o vídeo           │
+│                                  │  criptografado      │                         │
+│  4. "Sinalização" local          │                     │                         │
+│     (127.0.0.1, só no seu PC)    │                     │                         │
+│              │                   │                     │                         │
+│   cloudflared (túnel) ───────────┼──▶ Cloudflare ─────▶│  Abre o link e "se      │
+│                                  │  (só a página e o   │  apresenta" ao seu PC   │
+└──────────────────────────────────┘   aperto de mão)    └─────────────────────────┘
+```
+
+Existem dois caminhos.
+
+**1. O túnel (Cloudflare Quick Tunnel)** leva só a página do espectador e a "sinalização", que são poucos KB.
+- Ao clicar em *Iniciar sessão*, o app abre um servidor minúsculo **dentro do seu PC**, que só escuta em `127.0.0.1`. Por isso nenhuma porta fica aberta no seu roteador ou firewall.
+- O `cloudflared`, um programa oficial da Cloudflare que vem junto com o app, cria um endereço público aleatório, como `https://palavras-aleatorias.trycloudflare.com`. É gratuito e não precisa de conta.
+- O link enviado ao amigo é esse endereço mais um código de sala secreto, por exemplo `…trycloudflare.com/r/Xy7…`.
+- Ao clicar em *Encerrar*, o túnel fecha e o endereço deixa de existir: o link morre na hora.
+
+**2. O vídeo e o áudio vão direto do seu PC para o do amigo (P2P, via WebRTC).** Eles **não passam** pela Cloudflare nem por nenhum servidor, e vão criptografados (DTLS/SRTP).
+
+- **Se a rede não deixar a conexão direta** (algumas operadoras de 4G, CGNAT ou rede corporativa), dá para configurar um **TURN**, um servidor que retransmite o vídeo, em *Configurações → Rede*. É opcional; na maioria das redes de casa não precisa.
+
+## O que acontece, passo a passo
+
+1. Você abre o app e escolhe a fonte. Como o CS2 roda protegido pelo anti-cheat, a janela dele não aparece, e o app usa o **monitor** ("Tela cheia"). No CS2, use *Tela cheia em janela*.
+2. *Iniciar sessão*: o app sobe a sinalização local, cria uma sala com código aleatório de 128 bits e abre o túnel. Em ~10–20 s o link aparece com o botão **Copiar**.
+3. O amigo abre o link. A página dele conversa com o seu app pelo túnel e combina a conexão direta (oferta/resposta WebRTC e candidatos de rede).
+4. A conexão direta se forma e o vídeo começa, normalmente em 3–4 s.
+5. Se você ligar *Transmitir áudio do jogo*, um componente nativo (`audio-helper.exe`) usa um recurso do Windows que grava o som de **um processo só** (o `cs2.exe`) e manda esse som junto com o vídeo.
+6. *Pausar* para de capturar e o amigo vê "Pausado". *Encerrar* derruba tudo e invalida o link.
+
+## Peças do sistema
+
+| Peça | O que faz | Tecnologia |
+|---|---|---|
+| **App transmissor** | Interface, captura da tela, conexão com o espectador | Electron 45 + React + TypeScript |
+| **Sinalização embutida** | Põe os dois lados em contato e serve a página do espectador | Node.js (`http` + WebSocket), só em `127.0.0.1` |
+| **Túnel** | Dá um endereço público temporário | `cloudflared` (Cloudflare Quick Tunnel) |
+| **Helper de áudio** | Captura só o som do CS2 | Rust + WASAPI *Process Loopback* |
+| **Página do espectador** | Player com volume, tela cheia, estados e estatísticas; adaptada para celular | TypeScript puro + WebRTC |
+| **Codificador** | Comprime o vídeo na GPU | H.264 via Media Foundation (NVENC/AMF/Quick Sync) |
+
+## Desempenho
+
+- **Captura:** pelo Windows Graphics Capture, a forma oficial e eficiente do Windows.
+- **Codificação na GPU:** no teste, `NVIDIA H.264 Encoder MFT` por hardware. O app avisa se cair na CPU.
+- **Rede ruim:** o WebRTC ajusta a qualidade sozinho, reduzindo um pouco a resolução e o FPS ao mesmo tempo para continuar liso.
+- **Início rápido:** a transmissão começa já a 3 Mbps; o padrão 1080p30 usa até 8 Mbps.
+- **Medir o impacto no FPS:** use `scripts\bench\run-bench.ps1` com o PresentMon. A meta é perder até 5% de FPS.
+
+## Segurança e privacidade
+
+- **Não mexe no jogo:** não injeta nada, não lê memória e não abre o processo do CS2. Só lê o PID e grava o som pelo Windows, então é seguro para o VAC e o FACEIT.
+- **Não grava nada:** nem vídeo nem áudio, em lugar nenhum.
+- **Link privado:**
+  - O código da sala é aleatório e impossível de adivinhar.
+  - Entram no máximo **5 espectadores**; o sexto vê "Sala cheia".
+  - Não existe lista de salas.
+  - O link expira em 6 h ou quando você encerra.
+- **Proteções na página e na sinalização:**
+  - Aceitam só o próprio link (proteção contra *DNS rebinding*).
+  - Validam e limitam o tamanho de cada mensagem.
+  - Limitam tentativas de entrar e conexões simultâneas.
+  - Usam política de segurança estrita (CSP) e não vazam o link em referências.
+- **App endurecido:**
+  - A tela é isolada do sistema (sandbox).
+  - Só a própria tela do app pode dar comandos internos.
+  - O executável não aceita ser usado para rodar outros scripts.
+- **Segredos:** os do TURN e do túnel nomeado ficam criptografados pelo Windows.
+- **O seu IP:**
+  - Em conexão direta, o amigo consegue ver o seu IP; isso é natural do P2P.
+  - Com TURN configurado, a opção **"Ocultar meu IP"** esconde o IP.
+- **Logs:** ficam em `%APPDATA%\cs-transmissao-privada\app.log`, sem tokens e sem o link completo.
+
+## Onde estão as coisas
+
+| O quê | Onde |
+|---|---|
+| Atalho do app | Área de trabalho → *CS Transmissao Privada* |
+| App instalado | `%LOCALAPPDATA%\Programs\CS Transmissao Privada` |
+| Código-fonte | `Downloads\cs-transmissao-privada` |
+| Instalador para outro PC | `release\CS Transmissão Privada Setup 0.1.0.exe` |
+| Testes manuais e status | `docs\MANUAL_TESTS.md` |
+| Decisões técnicas | `docs\DECISIONS.md` |
+
+## Testes feitos
+
+- **Automáticos:**
+  - 36 testes unitários: protocolo, sinalização, túnel e WebRTC.
+  - 7 testes ponta a ponta no navegador: vídeo, sala ocupada, encerrar, link inválido, pausa, segurança e layout de celular.
+- **Teste real com o túnel da Cloudflare:**
+  - O link abriu e o espectador ficou ao vivo em 3–4 s.
+  - A conexão foi direta (P2P) e o vídeo foi codificado no NVENC.
+  - O áudio chegou com o mesmo volume da origem.
+  - Encerrar derrubou o link, e nenhum processo ficou rodando depois.
+- **Áudio:**
+  - Um processo tocando e outro silencioso: só o processo escolhido foi captado.
+  - O áudio do CS2 protegido também é captado.
+
+## Limitações conhecidas
+
+- **Janela do CS2:** ela não aparece porque o jogo roda protegido. Use o monitor; o amigo verá o que estiver nessa tela, inclusive se você der alt-tab.
+- **Túnel gratuito:** o Quick Tunnel não tem garantia de funcionamento. Se a Cloudflare cair, há as opções de túnel nomeado (com conta) e de rede local.
+- **Link novo a cada sessão:** o endereço muda toda vez; é só copiar e enviar de novo.
+- **Sem assinatura digital:** o executável não é assinado, então o Windows pode mostrar o aviso do SmartScreen.
+- **Ainda não testado:** com um amigo em outra cidade, num celular de verdade e com a medição de FPS no CS2.

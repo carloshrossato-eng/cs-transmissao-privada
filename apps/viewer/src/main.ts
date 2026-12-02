@@ -1,0 +1,596 @@
+import './viewer.css';
+import {
+  ControlMessageSchema,
+  ROOM_ID_RE,
+  ROOM_SLUG_RE,
+  ServerToViewerSchema,
+  parseMessage,
+  type AudioTrackInfo,
+  type IceServer,
+  type ServerToViewer,
+} from '@cs/protocol';
+import { formatQuality, sampleVideoStats, type StatsSample } from '@cs/webrtc-core';
+import { ICONS } from './icons';
+
+/* ---------------- DOM ---------------- */
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const stage = $('stage');
+const video = $<HTMLVideoElement>('video');
+const audiosBox = $('audios');
+const overlay = $('overlay');
+const overlayIcon = $('overlay-icon');
+const overlayTitle = $('overlay-title');
+const overlayText = $('overlay-text');
+const retryBtn = $<HTMLButtonElement>('retry');
+const unmuteBtn = $<HTMLButtonElement>('unmute');
+const muteBtn = $<HTMLButtonElement>('mute');
+const volume = $<HTMLInputElement>('volume');
+const statsBtn = $<HTMLButtonElement>('stats-btn');
+const statsBox = $('stats');
+const tracksBtn = $<HTMLButtonElement>('tracks-btn');
+const tracksPanel = $('tracks');
+const trackList = $('track-list');
+const toast = $('toast');
+const fsBtn = $<HTMLButtonElement>('fs');
+const stateBadge = $('state');
+const stateText = $('state-text');
+const viewersBadge = $('viewers');
+const viewersText = $('viewers-text');
+const qualityEl = $('quality');
+const bar = $('bar');
+
+function paintIcons(root: ParentNode = document) {
+  root.querySelectorAll<HTMLElement>('[data-icon]').forEach((el) => {
+    el.innerHTML = ICONS[el.dataset.icon as keyof typeof ICONS] ?? '';
+  });
+}
+paintIcons();
+
+let toastTimer: number | undefined;
+function showToast(text: string, ms = 3500) {
+  toast.textContent = text;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => (toast.hidden = true), ms);
+}
+
+const store = {
+  get(k: string): string | null {
+    try {
+      return localStorage.getItem(k);
+    } catch {
+      return null;
+    }
+  },
+  set(k: string, v: string) {
+    try {
+      localStorage.setItem(k, v);
+    } catch {
+      /* modo privado */
+    }
+  },
+};
+
+/* ---------------- Estado ---------------- */
+
+type ViewState = 'connecting' | 'waiting' | 'live' | 'paused' | 'away' | 'unstable' | 'reconnecting' | 'ended' | 'full' | 'invalid' | 'error';
+
+const TERMINAL: ViewState[] = ['ended', 'full', 'invalid', 'error'];
+
+const VIEW: Record<ViewState, { badge: string; cls: string; title?: string; text?: string; icon?: keyof typeof ICONS; spin?: boolean }> = {
+  connecting: { badge: 'Conectando', cls: '', title: 'Conectando…', text: 'Abrindo a transmissão.', icon: 'loader', spin: true },
+  waiting: { badge: 'Aguardando', cls: '', title: 'Aguardando a transmissão', text: 'Conectado à sala. O vídeo começa em instantes.', icon: 'loader', spin: true },
+  live: { badge: 'Ao vivo', cls: 'badge-live' },
+  paused: { badge: 'Pausado', cls: 'badge-warn', title: 'Transmissão pausada', text: 'A transmissão foi pausada. Ela volta automaticamente.', icon: 'pause' },
+  away: { badge: 'Fora do jogo', cls: 'badge-warn', title: 'Fora do jogo', text: 'O jogo saiu da tela de quem transmite. A imagem volta sozinha.', icon: 'pause' },
+  unstable: { badge: 'Instável', cls: 'badge-warn' },
+  reconnecting: { badge: 'Reconectando', cls: 'badge-warn', title: 'Reconectando…', text: 'A conexão caiu. Tentando voltar.', icon: 'loader', spin: true },
+  ended: { badge: 'Encerrada', cls: 'badge-danger', title: 'Transmissão encerrada', text: 'A sessão foi encerrada. Este link não funciona mais.', icon: 'stop' },
+  full: { badge: 'Sala cheia', cls: 'badge-danger', title: 'Sala cheia', text: 'O limite de espectadores desta transmissão foi atingido. Tente de novo daqui a pouco.', icon: 'users' },
+  invalid: { badge: 'Link inválido', cls: 'badge-danger', title: 'Link inválido ou expirado', text: 'Peça um link novo para quem está transmitindo.', icon: 'link' },
+  error: { badge: 'Erro', cls: 'badge-danger', title: 'Não foi possível conectar', text: 'Verifique sua internet e tente de novo.', icon: 'alert' },
+};
+
+let state: ViewState = 'connecting';
+function setState(next: ViewState, text?: string) {
+  state = next;
+  const v = VIEW[next];
+  stateBadge.className = `badge ${v.cls}`;
+  stateBadge.querySelector('.dot')!.className = next === 'live' ? 'dot dot-pulse' : 'dot';
+  stateText.textContent = v.badge;
+  if (v.title) {
+    overlay.hidden = false;
+    overlayTitle.textContent = v.title;
+    overlayText.textContent = text ?? v.text ?? '';
+    overlayIcon.innerHTML = v.icon ? ICONS[v.icon] : '';
+    overlayIcon.className = `overlay-icon${v.spin ? ' spin' : ''}`;
+  } else {
+    overlay.hidden = true;
+  }
+  retryBtn.hidden = next !== 'error';
+  void updateWakeLock();
+  if (TERMINAL.includes(next)) {
+    stopStats();
+    qualityEl.textContent = '';
+    viewersBadge.hidden = true;
+  }
+}
+
+/* ---------------- Faixas de áudio ---------------- */
+
+interface AudioTrackState {
+  mid: string;
+  track: MediaStreamTrack;
+  el: HTMLAudioElement;
+  name: string;
+  active: boolean;
+}
+const audioTracks = new Map<string, AudioTrackState>();
+/** Som liberado pelo usuário (navegadores exigem um toque antes de tocar áudio). */
+let soundOn = false;
+const prefKey = (name: string) => `faixa:${name}`;
+const wantsTrack = (name: string) => store.get(prefKey(name)) !== '0';
+const trackVolume = (name: string) => Number(store.get(`${prefKey(name)}:vol`) ?? '1');
+
+function applyAudio() {
+  const master = Number(volume.value);
+  for (const t of audioTracks.values()) {
+    const on = soundOn && t.active && wantsTrack(t.name);
+    t.el.muted = !on;
+    t.el.volume = Math.max(0, Math.min(1, master * trackVolume(t.name)));
+    if (on) void t.el.play().catch(() => {});
+  }
+  syncMute();
+}
+
+function hasAudio() {
+  return [...audioTracks.values()].some((t) => t.active && t.name);
+}
+
+function renderTracks() {
+  const list = [...audioTracks.values()].filter((t) => t.name);
+  tracksBtn.hidden = list.length === 0;
+  if (!list.length) tracksPanel.hidden = true;
+  trackList.replaceChildren(
+    ...list.map((t) => {
+      const row = document.createElement('div');
+      row.className = `track-row${t.active ? '' : ' off'}`;
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = wantsTrack(t.name);
+      cb.disabled = !t.active;
+      cb.onchange = () => {
+        store.set(prefKey(t.name), cb.checked ? '1' : '0');
+        if (cb.checked && !soundOn) soundOn = true;
+        applyAudio();
+      };
+      const span = document.createElement('span');
+      span.textContent = t.active ? t.name : `${t.name} (pausada)`;
+      label.append(cb, span);
+      const vol = document.createElement('input');
+      vol.type = 'range';
+      vol.min = '0';
+      vol.max = '1';
+      vol.step = '0.05';
+      vol.value = String(trackVolume(t.name));
+      vol.setAttribute('aria-label', `Volume de ${t.name}`);
+      vol.oninput = () => {
+        store.set(`${prefKey(t.name)}:vol`, vol.value);
+        applyAudio();
+      };
+      row.append(label, vol);
+      return row;
+    }),
+  );
+  syncMute();
+}
+
+function onTracksInfo(infos: AudioTrackInfo[]) {
+  const byMid = new Map(infos.map((i) => [i.mid, i]));
+  for (const t of audioTracks.values()) {
+    const info = byMid.get(t.mid);
+    t.name = info?.name ?? '';
+    t.active = !!info?.active;
+  }
+  renderTracks();
+  applyAudio();
+}
+
+function addAudioTrack(mid: string, track: MediaStreamTrack) {
+  audioTracks.get(mid)?.el.remove();
+  const el = document.createElement('audio');
+  el.autoplay = true;
+  el.muted = true;
+  el.srcObject = new MediaStream([track]);
+  audiosBox.append(el);
+  audioTracks.set(mid, { mid, track, el, name: '', active: false });
+}
+
+function clearAudioTracks() {
+  for (const t of audioTracks.values()) {
+    t.el.srcObject = null;
+    t.el.remove();
+  }
+  audioTracks.clear();
+  renderTracks();
+}
+
+function syncMute() {
+  const muted = !soundOn || Number(volume.value) === 0;
+  muteBtn.innerHTML = muted ? ICONS['volume-x'] : ICONS['volume-2'];
+  muteBtn.setAttribute('aria-label', muted ? 'Ativar som' : 'Silenciar');
+  unmuteBtn.hidden = soundOn || !hasAudio() || TERMINAL.includes(state);
+}
+function unmute() {
+  soundOn = true;
+  if (Number(volume.value) === 0) volume.value = '1';
+  applyAudio();
+}
+unmuteBtn.onclick = unmute;
+muteBtn.onclick = () => {
+  if (soundOn) {
+    soundOn = false;
+    applyAudio();
+  } else unmute();
+};
+volume.oninput = () => {
+  if (Number(volume.value) > 0) soundOn = true;
+  applyAudio();
+};
+tracksBtn.onclick = () => {
+  tracksPanel.hidden = !tracksPanel.hidden;
+  if (!tracksPanel.hidden) statsBox.hidden = true;
+};
+
+/* ---------------- Tela cheia, teclado, toque ---------------- */
+
+const doc = document as any;
+const isFullscreen = () => !!(document.fullscreenElement || doc.webkitFullscreenElement);
+
+async function toggleFullscreen() {
+  try {
+    if (isFullscreen()) {
+      await (document.exitFullscreen ?? doc.webkitExitFullscreen)?.call(document);
+      return;
+    }
+    const el = stage as any;
+    const request = el.requestFullscreen ?? el.webkitRequestFullscreen;
+    if (request) {
+      await request.call(el);
+      // celular: gira para paisagem quando o navegador permite (Android)
+      await (screen.orientation as any)?.lock?.('landscape').catch(() => {});
+    } else if ((video as any).webkitEnterFullscreen) {
+      // iPhone: só o <video> pode entrar em tela cheia
+      (video as any).webkitEnterFullscreen();
+    }
+  } catch {
+    /* sem suporte */
+  }
+}
+fsBtn.onclick = () => void toggleFullscreen();
+video.ondblclick = () => void toggleFullscreen();
+const onFsChange = () => {
+  fsBtn.innerHTML = isFullscreen() ? ICONS.minimize : ICONS.maximize;
+  if (!isFullscreen()) (screen.orientation as any)?.unlock?.();
+};
+document.addEventListener('fullscreenchange', onFsChange);
+document.addEventListener('webkitfullscreenchange', onFsChange);
+statsBtn.onclick = () => {
+  statsBox.hidden = !statsBox.hidden;
+  if (!statsBox.hidden) tracksPanel.hidden = true;
+};
+document.addEventListener('keydown', (e) => {
+  if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'f') void toggleFullscreen();
+  else if (k === 'm') muteBtn.click();
+  else if (k === 's') statsBtn.click();
+  else if (k === 'a' && !tracksBtn.hidden) tracksBtn.click();
+});
+
+let idleTimer: number | undefined;
+function wake() {
+  stage.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = window.setTimeout(() => {
+    if (state === 'live' && tracksPanel.hidden) stage.classList.add('idle');
+  }, 3000);
+}
+document.addEventListener('mousemove', wake, { passive: true });
+document.addEventListener('keydown', wake);
+// toque no vídeo: mostra/esconde os controles (no celular não há "mouse parado")
+video.addEventListener('pointerup', (e) => {
+  if (e.pointerType === 'mouse') return;
+  if (stage.classList.contains('idle')) wake();
+  else if (state === 'live') {
+    clearTimeout(idleTimer);
+    stage.classList.add('idle');
+  }
+});
+bar.addEventListener('pointerdown', wake, { passive: true });
+wake();
+
+/* Mantém a tela do celular acesa enquanto assiste. */
+let wakeLock: { release(): Promise<void> } | null = null;
+async function updateWakeLock() {
+  const want = (state === 'live' || state === 'paused' || state === 'away') && document.visibilityState === 'visible';
+  try {
+    if (want && !wakeLock && 'wakeLock' in navigator) {
+      wakeLock = await (navigator as any).wakeLock.request('screen');
+      (wakeLock as any).addEventListener?.('release', () => (wakeLock = null));
+    } else if (!want && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch {
+    wakeLock = null;
+  }
+}
+document.addEventListener('visibilitychange', () => void updateWakeLock());
+
+/* ---------------- Sinalização + WebRTC ---------------- */
+
+/** Aceita /r/<código> ou /<nome-da-sala> (ex.: /teamlibid). */
+function parseRoomId(): string {
+  const parts = location.pathname.split('/').filter(Boolean);
+  if (parts[0] === 'r' && parts.length === 2) return parts[1]!;
+  if (parts.length === 1 && ROOM_SLUG_RE.test(parts[0]!)) return parts[0]!;
+  return '';
+}
+const roomId = parseRoomId();
+const resumeStorageKey = `resume:${roomId}`;
+const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
+
+let ws: WebSocket | null = null;
+let pc: RTCPeerConnection | null = null;
+let iceServers: IceServer[] = [];
+let expectFreshOffer = true;
+let everLive = false;
+let reconnectStartedAt = 0;
+let reconnectAttempt = 0;
+let reconnectTimer: number | undefined;
+const RECONNECT_WINDOW_MS = 30_000;
+
+function wsSend(msg: unknown) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+function sessionGet(): string | undefined {
+  try {
+    return sessionStorage.getItem(resumeStorageKey) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+function sessionSet(v: string) {
+  try {
+    sessionStorage.setItem(resumeStorageKey, v);
+  } catch {
+    /* modo privado */
+  }
+}
+
+function connect() {
+  clearTimeout(reconnectTimer);
+  if (state !== 'reconnecting') setState('connecting');
+  const sock = new WebSocket(wsUrl);
+  ws = sock;
+  sock.onopen = () => {
+    const resumeKey = sessionGet();
+    sock.send(JSON.stringify(resumeKey ? { type: 'join', roomId, resumeKey } : { type: 'join', roomId }));
+  };
+  sock.onmessage = (ev) => {
+    const msg = parseMessage(ServerToViewerSchema, String(ev.data));
+    if (msg) void onServerMessage(msg);
+  };
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    ws = null;
+    if (TERMINAL.includes(state)) return;
+    scheduleReconnect();
+  };
+}
+
+function scheduleReconnect() {
+  if (!reconnectStartedAt) reconnectStartedAt = Date.now();
+  if (Date.now() - reconnectStartedAt > RECONNECT_WINDOW_MS) {
+    closePc();
+    setState('error');
+    return;
+  }
+  if (state !== 'live' && state !== 'paused' && state !== 'unstable') setState('reconnecting');
+  const delay = Math.min(8000, 1000 * 2 ** reconnectAttempt++);
+  reconnectTimer = window.setTimeout(connect, delay);
+}
+
+async function onServerMessage(msg: ServerToViewer) {
+  switch (msg.type) {
+    case 'joined':
+      iceServers = msg.iceServers;
+      sessionSet(msg.resumeKey);
+      expectFreshOffer = true;
+      reconnectAttempt = 0;
+      reconnectStartedAt = 0;
+      if (state !== 'live' && state !== 'paused') setState('waiting');
+      break;
+    case 'offer':
+      await handleOffer(msg.sdp);
+      break;
+    case 'ice':
+      if (pc && msg.candidate) await pc.addIceCandidate(msg.candidate).catch(() => {});
+      break;
+    case 'viewers':
+      viewersBadge.hidden = false;
+      viewersText.textContent = ` ${msg.count}`;
+      viewersBadge.title = `${msg.count} pessoa${msg.count === 1 ? '' : 's'} assistindo (máx. ${msg.max})`;
+      break;
+    case 'room-closed':
+      closeAll();
+      setState('ended');
+      break;
+    case 'error':
+      closeAll();
+      if (msg.code === 'ROOM_FULL') setState('full');
+      else if (msg.code === 'ROOM_NOT_FOUND') setState(everLive ? 'ended' : 'invalid');
+      else setState('error');
+      break;
+  }
+}
+
+function createPc(): RTCPeerConnection {
+  closePc();
+  const p = new RTCPeerConnection({ iceServers });
+  p.ontrack = (ev) => {
+    if (ev.track.kind === 'video') {
+      video.srcObject = new MediaStream([ev.track]);
+      // Sem forçar jitterBufferTarget = 0: isso causava travadinhas.
+      void video.play().catch(() => {});
+    } else if (ev.transceiver.mid) {
+      addAudioTrack(ev.transceiver.mid, ev.track);
+    }
+  };
+  p.onicecandidate = (ev) => wsSend({ type: 'ice', candidate: ev.candidate ? ev.candidate.toJSON() : null });
+  p.ondatachannel = (ev) => {
+    const dc = ev.channel;
+    dc.onmessage = (m) => {
+      const c = parseMessage(ControlMessageSchema, String(m.data));
+      if (!c) return;
+      if (c.type === 'paused') setState('paused');
+      else if (c.type === 'away') setState('away');
+      else if (c.type === 'back') setState('live');
+      else if (c.type === 'resumed') setState('live');
+      else if (c.type === 'ending') {
+        closeAll();
+        setState('ended');
+      } else if (c.type === 'tracks') onTracksInfo(c.tracks);
+    };
+  };
+  p.onconnectionstatechange = () => {
+    if (pc !== p || TERMINAL.includes(state)) return;
+    const s = p.connectionState;
+    if (s === 'connected') {
+      if (state === 'unstable' || state === 'reconnecting') setState('live');
+    } else if (s === 'disconnected') {
+      if (state === 'live') setState('unstable');
+    } else if (s === 'failed') {
+      setState('reconnecting', 'A conexão de vídeo caiu. Aguardando o transmissor reconectar.');
+    }
+  };
+  pc = p;
+  startStats();
+  return p;
+}
+
+/**
+ * Ajusta a resposta SDP: Opus estéreo 128 kbps e, no vídeo H.264, taxa inicial de 3 Mbps
+ * (o WebRTC começa em ~300 kbps e leva segundos para subir; com isso a imagem fica nítida logo).
+ */
+function tuneAnswer(sdp: string): string {
+  return sdp
+    .replace(/a=fmtp:(\d+) (.*useinbandfec=1.*)/g, (line, pt: string, params: string) =>
+      /stereo=1/.test(params) ? line : `a=fmtp:${pt} ${params};stereo=1;sprop-stereo=1;maxaveragebitrate=128000`,
+    )
+    .replace(/a=fmtp:(\d+) (.*packetization-mode=1.*)/g, (line, pt: string, params: string) =>
+      /x-google-start-bitrate/.test(params) ? line : `a=fmtp:${pt} ${params};x-google-start-bitrate=3000`,
+    );
+}
+
+async function answerOffer(p: RTCPeerConnection, sdp: string) {
+  await p.setRemoteDescription({ type: 'offer', sdp });
+  const answer = await p.createAnswer();
+  await p.setLocalDescription({ type: 'answer', sdp: tuneAnswer(answer.sdp ?? '') });
+  wsSend({ type: 'answer', sdp: p.localDescription!.sdp });
+}
+
+async function handleOffer(sdp: string) {
+  const fresh = expectFreshOffer || !pc;
+  expectFreshOffer = false;
+  if (fresh) clearAudioTracks();
+  const p = fresh ? createPc() : pc!;
+  try {
+    await answerOffer(p, sdp);
+  } catch (e) {
+    if (fresh) throw e;
+    // oferta de uma nova sessão do transmissor: recomeça a conexão
+    clearAudioTracks();
+    await answerOffer(createPc(), sdp);
+  }
+}
+
+video.addEventListener('playing', () => {
+  everLive = true;
+  if (state !== 'paused' && state !== 'away' && !TERMINAL.includes(state)) setState('live');
+});
+
+function closePc() {
+  pc?.close();
+  pc = null;
+}
+function closeAll() {
+  clearTimeout(reconnectTimer);
+  closePc();
+  const s = ws;
+  ws = null;
+  s?.close();
+  video.srcObject = null;
+  clearAudioTracks();
+  syncMute();
+}
+
+/* ---------------- Estatísticas ---------------- */
+
+let statsTimer: number | undefined;
+let lastSample: StatsSample | null = null;
+function startStats() {
+  stopStats();
+  lastSample = null;
+  statsTimer = window.setInterval(async () => {
+    if (!pc) return;
+    const s = sampleVideoStats(await pc.getStats(), 'in', lastSample);
+    if (!s) return;
+    lastSample = s;
+    qualityEl.textContent = state === 'live' || state === 'unstable' ? formatQuality(s) : '';
+    const rows: Array<[string, string]> = [
+      ['Resolução', s.width ? `${s.width}×${s.height}` : '—'],
+      ['FPS', String(s.fps)],
+      ['Taxa', `${(s.bitrateKbps / 1000).toFixed(1)} Mbps`],
+      ['Perda', `${s.lossPercent}%`],
+      ['RTT', s.rttMs === null ? '—' : `${s.rttMs} ms`],
+      ['Conexão', s.connection === 'relay' ? 'Retransmitida' : s.connection === 'direct' ? 'Direta' : '—'],
+    ];
+    statsBox.replaceChildren(
+      ...rows.flatMap(([k, v]) => {
+        const dt = document.createElement('dt');
+        dt.textContent = k;
+        const dd = document.createElement('dd');
+        dd.textContent = v;
+        return [dt, dd];
+      }),
+    );
+  }, 1000);
+}
+function stopStats() {
+  clearInterval(statsTimer);
+}
+
+retryBtn.onclick = () => {
+  reconnectAttempt = 0;
+  reconnectStartedAt = 0;
+  setState('connecting');
+  connect();
+};
+
+/* ---------------- Início ---------------- */
+
+syncMute();
+if (!ROOM_ID_RE.test(roomId)) setState('invalid');
+else connect();
+
+// exposto só para os testes e2e
+(window as any).__viewer = {
+  getState: () => state,
+  tracks: () => [...audioTracks.values()].map((t) => ({ mid: t.mid, name: t.name, active: t.active, muted: t.el.muted })),
+  viewers: () => (viewersBadge.hidden ? null : Number(viewersText.textContent)),
+};
