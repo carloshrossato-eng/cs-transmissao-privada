@@ -13,7 +13,7 @@ import {
   type RTCDataChannel,
   type RTCRtpTransceiver,
 } from 'werift';
-import { normalizeH264AnswerLevels } from '@cs/webrtc-core';
+import { H264Depacketizer, encodeFrameChunks, normalizeH264AnswerLevels, toAvcc } from '@cs/webrtc-core';
 import { MAX_AUDIO_TRACKS, type AudioTrackInfo, type ControlMessage, type HostToServer, type IceServer } from '@cs/protocol';
 
 /**
@@ -62,8 +62,22 @@ export interface ViewerStatus {
   state: 'connecting' | 'live' | 'unstable' | 'reconnecting';
 }
 
+/**
+ * Espectador cujo navegador não decodifica H.264 no WebRTC (TV Box com WebView antiga):
+ * ele abre o DataChannel "video" e recebe os mesmos quadros já codificados por ali,
+ * para tocar num <video> comum (Media Source Extensions). Nada é codificado de novo.
+ */
+interface MseSink {
+  dc: RTCDataChannel;
+  /** Só manda a partir de um quadro-chave (no começo, após perda ou fila cheia). */
+  waitingKey: boolean;
+}
+/** Fila do DataChannel acima disso (~1 s de vídeo): descarta até o próximo quadro-chave. */
+const MSE_MAX_BUFFERED = 1024 * 1024;
+
 interface Viewer {
   id: string;
+  mse?: MseSink;
   label: string;
   pc: RTCPeerConnection;
   video: RTCRtpTransceiver;
@@ -92,6 +106,7 @@ export class Relay {
   /** Último estado de controle (para quem entra depois). */
   private status: 'paused' | 'away' | null = null;
   private tracks: Array<{ index: number; name: string; active: boolean }> = [];
+  private depack = new H264Depacketizer();
 
   constructor(private opts: RelayOptions) {}
 
@@ -118,7 +133,11 @@ export class Relay {
         // a mesma faixa pode ir como Baseline ou Constrained Baseline (mesmo fluxo de vídeo)
         setTrackSourceCodecs(track, [h264(BASELINE), h264(CONSTRAINED_BASELINE)]);
         this.upVideo = { track, transceiver: tr };
-        for (const v of this.viewers.values()) void v.video.sender.replaceTrack(track);
+        this.depack.reset();
+        track.onReceiveRtp.subscribe((rtp) => {
+          if (this.upVideo?.track === track) this.onUpstreamRtp(rtp);
+        });
+        for (const v of this.viewers.values()) if (!v.mse) void v.video.sender.replaceTrack(track);
         this.requestKeyFrame(true);
       } else {
         const idx = up.getTransceivers().filter((t) => t.kind === 'audio').indexOf(tr);
@@ -179,6 +198,9 @@ export class Relay {
     this.viewers.set(id, v);
 
     video.sender.onPictureLossIndication.subscribe(() => this.requestKeyFrame());
+    pc.onDataChannel.subscribe((ch) => {
+      if (ch.label === 'video' && this.viewers.get(id) === v) this.attachMse(v, ch);
+    });
     dc.stateChanged.subscribe((s) => {
       if (s !== 'open') return;
       if (this.status) this.sendTo(v, { type: this.status });
@@ -237,6 +259,59 @@ export class Relay {
 
   private publish() {
     this.opts.onViewers([...this.viewers.values()].map((v) => ({ id: v.id, label: v.label, state: v.state })));
+  }
+
+  /* ---------------- vídeo pelo DataChannel (TV Box sem H.264 no WebRTC) ---------------- */
+
+  private attachMse(v: Viewer, dc: RTCDataChannel) {
+    v.mse = { dc, waitingKey: true };
+    // o vídeo não vai mais pelo RTP (o espectador recusou essa faixa): não gasta banda à toa
+    void v.video.sender.replaceTrack(null).catch(() => {});
+    dc.onMessage.subscribe((m) => {
+      if (String(m) === 'key') this.requestKeyFrame();
+    });
+    dc.stateChanged.subscribe((s) => {
+      if (s === 'open') this.requestKeyFrame(true);
+      else if ((s === 'closed' || s === 'closing') && v.mse?.dc === dc) v.mse = undefined;
+    });
+    if (dc.readyState === 'open') this.requestKeyFrame(true);
+    this.opts.log('viewer-mse');
+  }
+
+  private onUpstreamRtp(rtp: { header: { sequenceNumber: number; timestamp: number; marker: boolean }; payload: Buffer }) {
+    const sinks: MseSink[] = [];
+    for (const v of this.viewers.values()) if (v.mse && v.mse.dc.readyState === 'open') sinks.push(v.mse);
+    if (!sinks.length) {
+      this.depack.reset();
+      return;
+    }
+    const r = this.depack.push({ sequenceNumber: rtp.header.sequenceNumber, timestamp: rtp.header.timestamp, marker: rtp.header.marker, payload: rtp.payload });
+    if (!r) return;
+    if (r === 'lost') {
+      for (const s of sinks) s.waitingKey = true;
+      this.requestKeyFrame();
+      return;
+    }
+    let chunks: Buffer[] | null = null;
+    for (const s of sinks) {
+      if (s.waitingKey && !r.key) {
+        this.requestKeyFrame();
+        continue;
+      }
+      if (s.dc.bufferedAmount > MSE_MAX_BUFFERED) {
+        // rede não está dando conta: pula quadros em vez de acumular atraso
+        s.waitingKey = true;
+        this.requestKeyFrame();
+        continue;
+      }
+      s.waitingKey = false;
+      chunks ??= encodeFrameChunks(r.timestamp, r.key, toAvcc(r.nals)).map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength));
+      try {
+        for (const c of chunks) s.dc.send(c);
+      } catch {
+        s.waitingKey = true;
+      }
+    }
   }
 
   /* ---------------- controle (DataChannel) ---------------- */

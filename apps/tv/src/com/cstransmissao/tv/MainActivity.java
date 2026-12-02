@@ -30,7 +30,7 @@ public class MainActivity extends Activity implements LinkServer.Listener {
     /** Link novo do Cloudflare leva alguns segundos para existir: tenta a cada 5 s por até 3 min. */
     private static final int MAX_ATTEMPTS = 36;
     /** Igual ao versionName do AndroidManifest.xml. */
-    private static final String VERSION = "1.1";
+    private static final String VERSION = "1.2";
 
     /**
      * Na página da transmissão: liga o som sozinho (na TV não tem "toque para ativar") e,

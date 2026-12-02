@@ -27,6 +27,8 @@ O app `CS_Transmissao_TV.apk` transforma uma TV Box Android (7 ou mais novo) em 
 
 Se o link acabou de ser criado, a TV mostra "Abrindo a transmissão…" e tenta de novo sozinha até o endereço do Cloudflare existir (até 3 min).
 
+**TV Box com navegador interno antigo** (WebView que não decodifica H.264 no WebRTC): a página percebe sozinha e recebe o vídeo por um canal de dados da mesma conexão, tocando num player de vídeo comum, que usa o decodificador de hardware da TV Box. O PC não codifica nada a mais: são os mesmos quadros H.264. O atraso fica um pouco maior (~0,1–0,3 s). O áudio continua igual.
+
 ## Desenvolver
 
 Requisitos: Node.js 22+, Rust (`rustup`; o toolchain `stable-x86_64-pc-windows-gnu` funciona sem Visual Studio) e `cloudflared` (`winget install Cloudflare.cloudflared`).

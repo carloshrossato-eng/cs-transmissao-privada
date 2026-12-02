@@ -194,3 +194,112 @@ test('repetidor: pausado/fora do jogo chega a todos', async ({ browser }) => {
   relay.control({ type: 'back' });
   await expect.poll(() => viewerState(v)).toBe('live');
 });
+
+test('repetidor: TV Box sem H.264 no WebRTC recebe o vídeo pelo DataChannel (sem codificar de novo)', async ({ browser }) => {
+  test.setTimeout(90_000);
+  const app = await startApp(browser);
+  relay.setTracks([{ index: 0, name: 'Counter-Strike 2', active: true }]);
+  // WebView antiga: o WebRTC não lista H.264 (mas o <video> comum toca H.264)
+  const ctx = await browser.newContext();
+  await ctx.addInitScript(() => {
+    const orig = RTCRtpReceiver.getCapabilities.bind(RTCRtpReceiver);
+    RTCRtpReceiver.getCapabilities = (kind: string) => {
+      const c = orig(kind);
+      if (c && kind === 'video') c.codecs = c.codecs.filter((x) => x.mimeType.toLowerCase() !== 'video/h264');
+      return c;
+    };
+    const Orig = RTCPeerConnection;
+    (window as any).__pcs = [];
+    (window as any).RTCPeerConnection = function (cfg?: RTCConfiguration) {
+      const p = new Orig(cfg);
+      (window as any).__pcs.push(p);
+      return p;
+    };
+    (window as any).RTCPeerConnection.prototype = Orig.prototype;
+  });
+  const tv = await ctx.newPage();
+  await tv.goto(`${srv.localOrigin}${roomPath}`);
+  const normal = await openViewer(browser);
+  expect(await tv.evaluate(() => (window as any).__viewer.videoMode())).toBe('mse');
+  expect(await normal.evaluate(() => (window as any).__viewer.videoMode())).toBe('webrtc');
+
+  await expect.poll(() => viewerState(tv), { timeout: 25_000 }).toBe('live');
+  await expect.poll(() => viewerState(normal), { timeout: 25_000 }).toBe('live');
+  const vid = () =>
+    tv.evaluate(() => {
+      const v = document.getElementById('video') as HTMLVideoElement;
+      const b = v.buffered;
+      return { w: v.videoWidth, h: v.videoHeight, t: v.currentTime, lag: b.length ? b.end(b.length - 1) - v.currentTime : -1, mse: v.src.startsWith('blob:') };
+    });
+  await expect.poll(async () => (await vid()).w, { timeout: 15_000 }).toBe(1280);
+  const a = await vid();
+  expect(a.mse).toBe(true);
+  await tv.waitForTimeout(3000);
+  const b = await vid();
+  console.log('TV (MSE):', b);
+  expect(b.t - a.t).toBeGreaterThan(2); // o vídeo anda
+  expect(b.lag).toBeLessThan(0.6); // e não acumula atraso
+  // o áudio continua pelo WebRTC
+  await expect.poll(() => tv.evaluate(() => (window as any).__viewer.tracks()[0]?.name)).toBe('Counter-Strike 2');
+
+  // o vídeo NÃO vai em dobro para a TV (nada de RTP de vídeo) e o app segue com um codificador
+  const rtp = await tv.evaluate(async () => {
+    let bytes = 0;
+    const pcs: RTCPeerConnection[] = (window as any).__pcs ?? [];
+    for (const p of pcs) (await p.getStats()).forEach((s: any) => s.type === 'inbound-rtp' && s.kind === 'video' && (bytes += s.bytesReceived));
+    return bytes;
+  });
+  expect(rtp).toBe(0);
+  const enc = await app.evaluate(async () => {
+    let n = 0;
+    (await (window as any).pc.getStats()).forEach((s: any) => s.type === 'outbound-rtp' && s.kind === 'video' && n++);
+    return n;
+  });
+  expect(enc).toBe(1);
+
+  // fora do jogo e de volta: o vídeo volta a andar
+  relay.control({ type: 'away' });
+  await expect.poll(() => viewerState(tv)).toBe('away');
+  relay.control({ type: 'back' });
+  await expect.poll(() => viewerState(tv)).toBe('live');
+  const c = await vid();
+  await tv.waitForTimeout(1500);
+  expect((await vid()).t).toBeGreaterThan(c.t);
+});
+
+test('repetidor: espectador que recusa a faixa de vídeo (porta 0, sem H.264) recebe quadros pelo DataChannel', async ({ browser }) => {
+  test.setTimeout(60_000);
+  await startApp(browser);
+  // "WebView antiga" feita com o werift: só conhece VP8, então a resposta recusa o vídeo
+  const { RTCPeerConnection: WPC, RTCRtpCodecParameters } = await import('werift');
+  const { FrameReassembler } = await import('../packages/webrtc-core/src/index');
+  const pc = new WPC({
+    codecs: {
+      video: [new RTCRtpCodecParameters({ mimeType: 'video/VP8', clockRate: 90000 })],
+      audio: [new RTCRtpCodecParameters({ mimeType: 'audio/opus', clockRate: 48000, channels: 2 })],
+    },
+  });
+  const id = 'tvbox-old1';
+  const frames: Array<{ key: boolean; size: number }> = [];
+  const re = new FrameReassembler();
+  relay['opts'].signal = async (m: any) => {
+    if (m.viewerId !== id) return srv.sendFromHost(m);
+    if (m.type === 'offer') {
+      await pc.setRemoteDescription({ type: 'offer', sdp: m.sdp });
+      const dc = pc.createDataChannel('video', { ordered: true });
+      dc.onMessage.subscribe((d: any) => {
+        const f = re.push(new Uint8Array(d));
+        if (f) frames.push({ key: f.key, size: f.avcc.length });
+      });
+      await pc.setLocalDescription(await pc.createAnswer());
+      expect(pc.localDescription!.sdp).toMatch(/m=video 0 /);
+      await relay.onAnswer(id, pc.localDescription!.sdp);
+    } else if (m.type === 'ice' && m.candidate) await pc.addIceCandidate(m.candidate);
+  };
+  pc.onIceCandidate.subscribe((c) => c && void relay.onIce(id, { candidate: c.candidate, sdpMid: c.sdpMid ?? null, sdpMLineIndex: c.sdpMLineIndex ?? null }));
+  await relay.addViewer(id);
+  await expect.poll(() => frames.length, { timeout: 20_000 }).toBeGreaterThan(30);
+  expect(frames[0]!.key).toBe(true); // começa por um quadro-chave
+  console.log('quadros pelo DataChannel:', frames.length, 'primeiro:', frames[0]);
+  await pc.close();
+});

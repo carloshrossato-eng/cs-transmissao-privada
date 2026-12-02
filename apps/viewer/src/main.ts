@@ -1,3 +1,4 @@
+import './compat';
 import './viewer.css';
 import {
   ControlMessageSchema,
@@ -11,6 +12,7 @@ import {
 } from '@cs/protocol';
 import { formatQuality, sampleVideoStats, type StatsSample } from '@cs/webrtc-core';
 import { ICONS } from './icons';
+import { MsePlayer, mseSupported } from './mse-player';
 
 /* ---------------- DOM ---------------- */
 
@@ -71,6 +73,18 @@ const store = {
     }
   },
 };
+
+/* ---------------- Como o vídeo chega ---------------- */
+
+/** A transmissão é só H.264 (codificada uma vez na placa de vídeo). */
+function webrtcH264(): boolean {
+  const R = (window as any).RTCRtpReceiver;
+  const caps = R && typeof R.getCapabilities === 'function' ? R.getCapabilities('video') : null;
+  if (!caps) return true; // navegador não informa: tenta mesmo assim
+  return caps.codecs.some((c: { mimeType: string }) => c.mimeType.toLowerCase() === 'video/h264');
+}
+/** 'webrtc': normal. 'mse': H.264 pelo DataChannel, tocado num <video> comum. 'none': sem como tocar. */
+const VIDEO_MODE: 'webrtc' | 'mse' | 'none' = webrtcH264() ? 'webrtc' : mseSupported() ? 'mse' : 'none';
 
 /* ---------------- Estado ---------------- */
 
@@ -446,11 +460,30 @@ async function onServerMessage(msg: ServerToViewer) {
   }
 }
 
+/**
+ * Navegador sem H.264 no WebRTC (TV Box com WebView antiga): o vídeo vem pelo DataChannel
+ * "video" e toca num <video> comum, pelo decodificador do aparelho. O áudio continua no WebRTC.
+ */
+let player: MsePlayer | null = null;
+
 function createPc(): RTCPeerConnection {
   closePc();
-  const p = new RTCPeerConnection({ iceServers });
+  // unified-plan: WebViews antigas (Chrome < 72) usam outro formato de SDP por padrão
+  const p = new RTCPeerConnection({ iceServers, sdpSemantics: 'unified-plan' } as RTCConfiguration);
+  if (VIDEO_MODE === 'mse') {
+    const dc = p.createDataChannel('video', { ordered: true });
+    dc.binaryType = 'arraybuffer';
+    const pl = new MsePlayer(video, () => {
+      if (dc.readyState === 'open') dc.send('key');
+    });
+    player = pl;
+    dc.onmessage = (m) => {
+      if (m.data instanceof ArrayBuffer) pl.push(m.data);
+    };
+  }
   p.ontrack = (ev) => {
     if (ev.track.kind === 'video') {
+      if (VIDEO_MODE === 'mse') return;
       video.srcObject = new MediaStream([ev.track]);
       // Sem forçar jitterBufferTarget = 0: isso causava travadinhas.
       void video.play().catch(() => {});
@@ -506,6 +539,18 @@ function tuneAnswer(sdp: string): string {
 
 async function answerOffer(p: RTCPeerConnection, sdp: string) {
   await p.setRemoteDescription({ type: 'offer', sdp });
+  if (VIDEO_MODE === 'mse') {
+    // recusa o vídeo por RTP (vem pelo DataChannel): o transmissor não manda em dobro
+    for (const t of p.getTransceivers ? p.getTransceivers() : []) {
+      if (t.receiver.track && t.receiver.track.kind === 'video') {
+        try {
+          t.direction = 'inactive';
+        } catch {
+          /* navegador antigo */
+        }
+      }
+    }
+  }
   const answer = await p.createAnswer();
   await p.setLocalDescription({ type: 'answer', sdp: tuneAnswer(answer.sdp ?? '') });
   wsSend({ type: 'answer', sdp: p.localDescription!.sdp });
@@ -534,6 +579,8 @@ video.addEventListener('playing', () => {
 function closePc() {
   pc?.close();
   pc = null;
+  player?.destroy();
+  player = null;
 }
 function closeAll() {
   clearTimeout(reconnectTimer);
@@ -541,7 +588,7 @@ function closeAll() {
   const s = ws;
   ws = null;
   s?.close();
-  video.srcObject = null;
+  if (video.srcObject) video.srcObject = null;
   clearAudioTracks();
   syncMute();
 }
@@ -597,16 +644,9 @@ retryBtn.onclick = () => {
 
 /* ---------------- Início ---------------- */
 
-/** A transmissão é só H.264 (codificada uma vez na placa de vídeo): sem decodificador, não há imagem. */
-function supportsH264(): boolean {
-  const caps = typeof RTCRtpReceiver !== 'undefined' ? RTCRtpReceiver.getCapabilities?.('video') : null;
-  if (!caps) return true; // navegador não informa: tenta mesmo assim
-  return caps.codecs.some((c) => c.mimeType.toLowerCase() === 'video/h264');
-}
-
 syncMute();
 if (!ROOM_ID_RE.test(roomId)) setState('invalid');
-else if (!supportsH264()) setState('unsupported');
+else if (VIDEO_MODE === 'none') setState('unsupported');
 else connect();
 
 // exposto só para os testes e2e
@@ -614,4 +654,5 @@ else connect();
   getState: () => state,
   tracks: () => [...audioTracks.values()].map((t) => ({ mid: t.mid, name: t.name, active: t.active, muted: t.el.muted })),
   viewers: () => (viewersBadge.hidden ? null : Number(viewersText.textContent)),
+  videoMode: () => VIDEO_MODE,
 };

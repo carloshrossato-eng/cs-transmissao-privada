@@ -10,7 +10,9 @@ export default defineConfig({
     outDir: path.join(root, 'dist/viewer'),
     emptyOutDir: true,
     assetsDir: 'assets',
-    target: 'es2022',
+    // WebView de TV Box que nunca foi atualizada (Chrome 6x/7x) também precisa rodar a página
+    target: ['chrome61', 'safari13', 'firefox68'],
+    cssTarget: ['chrome61', 'safari13', 'firefox68'],
     // sem inline de assets (CSP: nada de data: em scripts)
     assetsInlineLimit: 0,
   },

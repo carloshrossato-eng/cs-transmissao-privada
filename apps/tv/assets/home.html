@@ -6,7 +6,8 @@
     <title>CS Transmissão TV</title>
     <link rel="stylesheet" href="tokens.css" />
     <style>
-      /* Tela de TV ("de longe"): tamanhos proporcionais à altura da tela */
+      /* Tela de TV ("de longe"): tamanhos proporcionais à altura da tela.
+         Sem "gap" em flex (WebView anterior ao Chrome 84 ignora): espaços com margem. */
       html, body { height: 100%; overflow: hidden; }
       /* jeito de app, não de site */
       * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
@@ -17,22 +18,24 @@
         display: grid;
         grid-template-columns: 1fr auto;
         align-items: center;
+        grid-gap: 7vh;
         gap: 7vh;
         padding: 8vh 9vw;
       }
-      .brand { display: flex; align-items: center; gap: 1.6vh; color: var(--text-muted); font-size: 2.6vh; font-weight: var(--fw-medium); }
-      .brand-mark { width: 4.4vh; height: 4.4vh; border-radius: 1vh; background: var(--accent); display: grid; place-items: center; }
+      .brand { display: flex; align-items: center; color: var(--text-muted); font-size: 2.6vh; font-weight: var(--fw-medium); }
+      .brand-mark { flex: none; margin-right: 1.6vh; width: 4.4vh; height: 4.4vh; border-radius: 1vh; background: var(--accent); display: grid; place-items: center; }
       .brand-mark svg { width: 2.2vh; height: 2.2vh; }
       h1 { margin: 4vh 0 3vh; font-size: 6vh; line-height: 1.1; font-weight: var(--fw-bold); letter-spacing: -0.01em; }
-      ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 2.4vh; }
-      li { display: flex; gap: 2vh; align-items: baseline; color: var(--text); }
-      li b { flex: none; width: 4.4vh; height: 4.4vh; border-radius: 50%; display: grid; place-items: center; background: var(--surface-3); color: var(--text); font-size: 2.4vh; }
+      ol { margin: 0; padding: 0; list-style: none; display: grid; grid-gap: 2.4vh; gap: 2.4vh; }
+      li { display: flex; align-items: baseline; color: var(--text); }
+      li b { flex: none; margin-right: 2vh; width: 4.4vh; height: 4.4vh; border-radius: 50%; display: grid; place-items: center; background: var(--surface-3); color: var(--text); font-size: 2.4vh; }
       .hint { margin: 3.6vh 0 0; color: var(--text-muted); font-size: 2.5vh; }
-      .last { margin-top: 5vh; display: flex; align-items: center; gap: 2vh; flex-wrap: wrap; }
+      .last { margin-top: 5vh; display: flex; align-items: center; flex-wrap: wrap; }
+      .last .btn { margin-right: 2vh; }
       .btn { min-height: 7vh; padding: 0 3.2vh; font-size: 2.8vh; border-radius: 1.2vh; }
       .btn:focus { outline: none; box-shadow: 0 0 0 0.6vh rgba(79, 140, 255, 0.75); }
       .last-host { color: var(--text-faint); font-family: var(--font-mono); font-size: 2.2vh; }
-      .qr-side { display: grid; justify-items: center; gap: 2.4vh; }
+      .qr-side { display: grid; justify-items: center; grid-gap: 2.4vh; gap: 2.4vh; }
       .qr { background: #fff; border-radius: 2vh; padding: 2.4vh; width: 54vh; height: 54vh; box-shadow: var(--shadow); }
       .qr svg { width: 100%; height: 100%; display: block; }
       .addr-label { color: var(--text-muted); font-size: 2.3vh; }
@@ -41,12 +44,12 @@
       .offline strong { display: block; margin-bottom: 1.2vh; color: var(--warn); }
       .nocodec { margin-top: 3.6vh; max-width: 80vh; padding: 2.4vh 3vh; border-radius: 1.4vh; background: var(--danger-soft); border: 1px solid rgba(255, 92, 92, 0.35); font-size: 2.4vh; color: var(--text); }
       .nocodec strong { display: block; margin-bottom: 0.8vh; color: var(--danger); font-size: 2.7vh; }
-      .opt { margin-top: 4vh; display: flex; align-items: center; gap: 3vh; width: 100%; max-width: 80vh; padding: 2vh 2.6vh; border-radius: 1.4vh; border: 1px solid var(--border); background: var(--surface-1); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+      .opt { margin-top: 4vh; display: flex; align-items: center; width: 100%; max-width: 80vh; padding: 2vh 2.6vh; border-radius: 1.4vh; border: 1px solid var(--border); background: var(--surface-1); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
       .opt:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 0.6vh rgba(79, 140, 255, 0.75); }
-      .opt-text { flex: 1; display: grid; gap: 0.6vh; }
+      .opt-text { flex: 1; display: grid; grid-gap: 0.6vh; gap: 0.6vh; }
       .opt-title { font-size: 2.8vh; font-weight: var(--fw-medium); }
       .opt-desc { font-size: 2.2vh; color: var(--text-muted); }
-      .switch { flex: none; width: 8vh; height: 4.4vh; border-radius: 99vh; background: var(--surface-3); position: relative; transition: background var(--transition); }
+      .switch { flex: none; margin-left: 3vh; width: 8vh; height: 4.4vh; border-radius: 99vh; background: var(--surface-3); position: relative; transition: background var(--transition); }
       .knob { position: absolute; top: 0.5vh; left: 0.5vh; width: 3.4vh; height: 3.4vh; border-radius: 50%; background: var(--text-muted); transition: transform var(--transition), background var(--transition); }
       .opt[aria-pressed="true"] .switch { background: var(--accent); }
       .opt[aria-pressed="true"] .knob { transform: translateX(3.6vh); background: #fff; }
@@ -70,7 +73,7 @@
 
         <div id="nocodec" class="nocodec" hidden>
           <strong>Esta TV Box pode não mostrar o vídeo</strong>
-          O navegador interno dela não decodifica vídeo H.264. Atualize o
+          O navegador interno dela não toca vídeo H.264. Atualize o
           <em>Android System WebView</em> pela Play Store e abra o app de novo.
         </div>
 
@@ -149,12 +152,13 @@
 
       $('reconnect').onclick = function () { location.href = 'app://reconnect'; };
 
-      // a transmissão é só H.264: avisa logo se o navegador interno não decodifica
+      // A transmissão é só H.264. Sem H.264 no WebRTC (WebView antiga), o vídeo vem por outro
+      // caminho e toca num <video> comum (MSE). Só avisa se nenhum dos dois funcionar.
       (function () {
         var caps = window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities && RTCRtpReceiver.getCapabilities('video');
-        if (!caps) return;
-        var ok = caps.codecs.some(function (c) { return c.mimeType.toLowerCase() === 'video/h264'; });
-        $('nocodec').hidden = ok;
+        var webrtc = !caps || caps.codecs.some(function (c) { return c.mimeType.toLowerCase() === 'video/h264'; });
+        var mse = !!(window.MediaSource && MediaSource.isTypeSupported && MediaSource.isTypeSupported('video/mp4; codecs="avc1.42e01f"'));
+        $('nocodec').hidden = webrtc || mse;
       })();
     </script>
   </body>
