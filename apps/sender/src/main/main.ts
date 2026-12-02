@@ -271,7 +271,7 @@ async function startSession(): Promise<Result<SessionInfo>> {
       msg = 'Não encontrei o cloudflared. Reinstale o app ou veja o README.';
     else if (e instanceof TunnelError && e.code === 'TIMEOUT')
       msg = 'O túnel da Cloudflare não abriu a tempo. Verifique sua internet e tente de novo.';
-    else if (e instanceof TunnelError && e.code === 'EXITED')
+    else if (e instanceof TunnelError && e.code === 'EXITED' && !e.message.includes('Cloudflare recusou'))
       msg = 'O cloudflared fechou ao abrir o túnel. Se existir um arquivo config.yml em %USERPROFILE%\\.cloudflared, renomeie-o e tente de novo.';
     log('session-start-failed', { code: (e as TunnelError).code ?? 'ERR' });
     return { ok: false, error: msg };

@@ -4,6 +4,7 @@ import {
   connectionKind,
   formatQuality,
   isHardwareEncoder,
+  normalizeH264AnswerLevels,
   sampleVideoStats,
   sortCodecsH264First,
 } from './index';
@@ -99,5 +100,30 @@ describe('stats', () => {
 
   it('retorna null sem RTP de vídeo', () => {
     expect(sampleVideoStats(new Map(), 'in', null)).toBeNull();
+  });
+});
+
+describe('normalizeH264AnswerLevels', () => {
+  const ans = (id: string, asym = true) =>
+    `v=0\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 ${asym ? 'level-asymmetry-allowed=1;' : ''}packetization-mode=1;profile-level-id=${id}\r\n`;
+
+  it('troca só o nível de Constrained Baseline (emulador 2.1, TV Box 5.1)', () => {
+    expect(normalizeH264AnswerLevels(ans('42e015'))).toContain('profile-level-id=42e01f');
+    expect(normalizeH264AnswerLevels(ans('42E033'))).toContain('profile-level-id=42e01f');
+    expect(normalizeH264AnswerLevels(ans('42c028'))).toContain('profile-level-id=42e01f');
+  });
+
+  it('mantém Baseline como Baseline', () => {
+    expect(normalizeH264AnswerLevels(ans('420028'))).toContain('profile-level-id=42001f');
+  });
+
+  it('não mexe sem level-asymmetry-allowed, nem em outros perfis', () => {
+    expect(normalizeH264AnswerLevels(ans('42e015', false))).toContain('profile-level-id=42e015');
+    expect(normalizeH264AnswerLevels(ans('640033'))).toContain('profile-level-id=640033');
+  });
+
+  it('resposta igual à oferta continua igual', () => {
+    const sdp = ans('42e01f');
+    expect(normalizeH264AnswerLevels(sdp)).toBe(sdp);
   });
 });

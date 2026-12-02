@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0d10" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Enviar para a TV</title>
+    <link rel="stylesheet" href="/tokens.css" />
+    <style>
+      body { min-height: 100vh; font-size: var(--fs-lg); }
+      main { max-width: 480px; margin: 0 auto; padding: var(--sp-8) var(--sp-4); display: grid; gap: var(--sp-5); }
+      .brand { display: flex; align-items: center; gap: var(--sp-2); color: var(--text-muted); font-size: var(--fs-sm); font-weight: var(--fw-medium); }
+      .brand-mark { width: 24px; height: 24px; border-radius: 6px; background: var(--accent); display: grid; place-items: center; }
+      h1 { margin: 0; font-size: 26px; line-height: 1.2; font-weight: var(--fw-bold); }
+      p { margin: 0; color: var(--text-muted); }
+      label { font-size: var(--fs-sm); font-weight: var(--fw-medium); color: var(--text-muted); display: block; margin-bottom: var(--sp-2); }
+      textarea {
+        width: 100%; min-height: 96px; resize: vertical; padding: var(--sp-3);
+        background: var(--surface-1); color: var(--text); border: 1px solid var(--border-strong);
+        border-radius: var(--radius-md); font: inherit; font-family: var(--font-mono); font-size: 15px;
+      }
+      textarea:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus-ring); }
+      .btn { min-height: 52px; font-size: var(--fs-lg); border-radius: var(--radius-md); width: 100%; }
+      .alert { font-size: var(--fs-md); }
+      .alert-ok { background: var(--ok-soft); border-color: rgba(47, 207, 122, 0.35); }
+      .small { font-size: var(--fs-sm); color: var(--text-faint); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand">
+        <span class="brand-mark"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path fill="#fff" d="M7 4l13 8-13 8z" /></svg></span>
+        CS Transmissão TV
+      </div>
+      <h1>Enviar para a TV</h1>
+      <p>Cole o link da transmissão que você recebeu (pelo WhatsApp, por exemplo).</p>
+
+      <form id="form">
+        <label for="link">Link da transmissão</label>
+        <textarea id="link" name="link" placeholder="https://…" autocomplete="off" autocapitalize="off" spellcheck="false" required></textarea>
+      </form>
+
+      <button id="send" class="btn btn-primary" type="submit" form="form">Enviar para a TV</button>
+      <div id="msg" class="alert" role="status" aria-live="polite" hidden></div>
+      <p class="small">Toque e segure no campo acima e escolha <strong>Colar</strong>.</p>
+    </main>
+
+    <script>
+      var form = document.getElementById('form');
+      var link = document.getElementById('link');
+      var send = document.getElementById('send');
+      var msg = document.getElementById('msg');
+      var key = new URLSearchParams(location.search).get('k') || '';
+
+      function show(ok, text) {
+        msg.hidden = false;
+        msg.className = 'alert ' + (ok ? 'alert-ok' : 'alert-danger');
+        msg.textContent = text;
+      }
+
+      form.onsubmit = function (e) {
+        e.preventDefault();
+        if (!link.value.trim()) return show(false, 'Cole o link primeiro.');
+        send.disabled = true;
+        send.textContent = 'Enviando…';
+        fetch('/enviar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ k: key, link: link.value }).toString(),
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (j) { show(j.ok, j.msg); if (j.ok) link.value = ''; })
+          .catch(function () { show(false, 'Não consegui falar com a TV. Ela está ligada e no mesmo Wi-Fi?'); })
+          .finally(function () { send.disabled = false; send.textContent = 'Enviar para a TV'; });
+      };
+    </script>
+  </body>
+</html>

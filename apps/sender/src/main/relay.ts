@@ -13,6 +13,7 @@ import {
   type RTCDataChannel,
   type RTCRtpTransceiver,
 } from 'werift';
+import { normalizeH264AnswerLevels } from '@cs/webrtc-core';
 import { MAX_AUDIO_TRACKS, type AudioTrackInfo, type ControlMessage, type HostToServer, type IceServer } from '@cs/protocol';
 
 /**
@@ -213,7 +214,8 @@ export class Relay {
   async onAnswer(id: string, sdp: string) {
     const v = this.viewers.get(id);
     if (!v) return;
-    await v.pc.setRemoteDescription({ type: 'answer', sdp }).catch((e) => this.opts.log('viewer-answer-error', { message: String(e?.message ?? e) }));
+    // aparelhos com outro nível H.264 (TV Box, emulador) seriam recusados: ver normalizeH264AnswerLevels
+    await v.pc.setRemoteDescription({ type: 'answer', sdp: normalizeH264AnswerLevels(sdp, BASELINE, CONSTRAINED_BASELINE) }).catch((e) => this.opts.log('viewer-answer-error', { message: String(e?.message ?? e) }));
   }
 
   async onIce(id: string, candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null } | null) {

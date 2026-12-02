@@ -16,6 +16,17 @@ Transmite a janela do Counter-Strike 2 para **um** amigo, que assiste pelo naveg
 
 Se a conexão direta falhar entre as duas redes (CGNAT, 4G, rede corporativa), configure um TURN em **Configurações → Rede**.
 
+## Assistir na TV Box (Android)
+
+O app `CS_Transmissao_TV.apk` transforma uma TV Box Android (7 ou mais novo) em mais um espectador:
+
+1. Instale o APK na TV Box (pendrive ou app **Downloader**; permita "fontes desconhecidas" uma vez).
+2. Abra **CS Transmissão TV**: aparece um QR code.
+3. Escaneie com o celular (no **mesmo Wi-Fi**), cole o link da transmissão e toque em **Enviar para a TV**.
+4. A TV abre em tela cheia, com som. **Voltar** no controle volta para o QR code; **Abrir a última transmissão** reconecta sem escanear de novo.
+
+Se o link acabou de ser criado, a TV mostra "Abrindo a transmissão…" e tenta de novo sozinha até o endereço do Cloudflare existir (até 3 min).
+
 ## Desenvolver
 
 Requisitos: Node.js 22+, Rust (`rustup`; o toolchain `stable-x86_64-pc-windows-gnu` funciona sem Visual Studio) e `cloudflared` (`winget install Cloudflare.cloudflared`).
@@ -31,12 +42,22 @@ node scripts/test-audio-helper.mjs   # isolamento do áudio por processo (toca u
 node scripts/smoke-app.mjs           # app real + túnel real + espectador (abre janelas: não rode com o jogo em tela cheia)
 ```
 
+App da TV (Java puro, sem Gradle/Android Studio): precisa de JDK 17 e do Android SDK (`platforms;android-34`, `build-tools;34.0.0`) na pasta `ANDROID_TOOLS` (padrão `E:\android-tools`, ver o topo de `scripts/build-tv.mjs`).
+
+```powershell
+npm run build:tv                          # gera release/CS_Transmissao_TV.apk (assinado)
+node scripts/smoke-tv.mjs <código-da-TV>  # app real → link enviado à TV (emulador ou TV Box via adb)
+```
+
+A chave que assina o APK fica fora do repositório (`ANDROID_TOOLS\cs-tv.keystore`). Guarde-a: atualizar o app na TV exige a mesma chave (senão é preciso desinstalar antes).
+
 ## Estrutura
 
 | Pasta | O que é |
 |---|---|
 | `apps/sender` | App Electron: main (sinalização embutida, túnel, helper de áudio), preload, interface React |
 | `apps/viewer` | Página do espectador (TypeScript puro), servida pelo próprio app |
+| `apps/tv` | App Android para TV Box: QR code, servidor local para o celular enviar o link, WebView com a página do espectador |
 | `apps/audio-helper` | Executável Rust: captura o áudio de um processo e escreve PCM no stdout |
 | `packages/protocol` | Mensagens e validação (zod) |
 | `packages/signaling` | Servidor HTTP + WebSocket embutível |

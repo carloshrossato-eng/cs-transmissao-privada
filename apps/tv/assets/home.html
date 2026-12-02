@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CS Transmissão TV</title>
+    <link rel="stylesheet" href="tokens.css" />
+    <style>
+      /* Tela de TV ("de longe"): tamanhos proporcionais à altura da tela */
+      html, body { height: 100%; overflow: hidden; }
+      body { font-size: 3.2vh; }
+      .page {
+        height: 100%;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        align-items: center;
+        gap: 7vh;
+        padding: 8vh 9vw;
+      }
+      .brand { display: flex; align-items: center; gap: 1.6vh; color: var(--text-muted); font-size: 2.6vh; font-weight: var(--fw-medium); }
+      .brand-mark { width: 4.4vh; height: 4.4vh; border-radius: 1vh; background: var(--accent); display: grid; place-items: center; }
+      .brand-mark svg { width: 2.2vh; height: 2.2vh; }
+      h1 { margin: 4vh 0 3vh; font-size: 6vh; line-height: 1.1; font-weight: var(--fw-bold); letter-spacing: -0.01em; }
+      ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 2.4vh; }
+      li { display: flex; gap: 2vh; align-items: baseline; color: var(--text); }
+      li b { flex: none; width: 4.4vh; height: 4.4vh; border-radius: 50%; display: grid; place-items: center; background: var(--surface-3); color: var(--text); font-size: 2.4vh; }
+      .hint { margin: 3.6vh 0 0; color: var(--text-muted); font-size: 2.5vh; }
+      .last { margin-top: 5vh; display: flex; align-items: center; gap: 2vh; flex-wrap: wrap; }
+      .btn { min-height: 7vh; padding: 0 3.2vh; font-size: 2.8vh; border-radius: 1.2vh; }
+      .btn:focus { outline: none; box-shadow: 0 0 0 0.6vh rgba(79, 140, 255, 0.75); }
+      .last-host { color: var(--text-faint); font-family: var(--font-mono); font-size: 2.2vh; }
+      .qr-side { display: grid; justify-items: center; gap: 2.4vh; }
+      .qr { background: #fff; border-radius: 2vh; padding: 2.4vh; width: 54vh; height: 54vh; box-shadow: var(--shadow); }
+      .qr svg { width: 100%; height: 100%; display: block; }
+      .addr-label { color: var(--text-muted); font-size: 2.3vh; }
+      .addr { font-family: var(--font-mono); font-size: 2.5vh; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 1vh; padding: 1vh 1.8vh; }
+      .offline { width: 54vh; padding: 4vh; border-radius: 2vh; background: var(--warn-soft); border: 1px solid rgba(255, 197, 61, 0.35); font-size: 2.8vh; }
+      .offline strong { display: block; margin-bottom: 1.2vh; color: var(--warn); }
+      .nocodec { margin-top: 3.6vh; max-width: 80vh; padding: 2.4vh 3vh; border-radius: 1.4vh; background: var(--danger-soft); border: 1px solid rgba(255, 92, 92, 0.35); font-size: 2.4vh; color: var(--text); }
+      .nocodec strong { display: block; margin-bottom: 0.8vh; color: var(--danger); font-size: 2.7vh; }
+      .nocodec em { font-style: normal; font-weight: var(--fw-bold); }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <section>
+        <div class="brand">
+          <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#fff" d="M7 4l13 8-13 8z" /></svg></span>
+          CS Transmissão TV
+        </div>
+        <h1>Assistir na TV</h1>
+        <ol>
+          <li><b>1</b><span>Aponte a câmera do celular para o QR code</span></li>
+          <li><b>2</b><span>Cole o link da transmissão que você recebeu</span></li>
+          <li><b>3</b><span>Toque em <strong>Enviar para a TV</strong></span></li>
+        </ol>
+        <p class="hint">O celular precisa estar no mesmo Wi-Fi da TV Box.</p>
+
+        <div id="nocodec" class="nocodec" hidden>
+          <strong>Esta TV Box pode não mostrar o vídeo</strong>
+          O navegador interno dela não decodifica vídeo H.264. Atualize o
+          <em>Android System WebView</em> pela Play Store e abra o app de novo.
+        </div>
+
+        <div id="last" class="last" hidden>
+          <button id="reconnect" class="btn btn-primary">Abrir a última transmissão</button>
+          <span id="last-host" class="last-host"></span>
+        </div>
+      </section>
+
+      <section class="qr-side">
+        <div id="qr" class="qr" role="img" aria-label="QR code para enviar o link"></div>
+        <div id="addr-box" hidden>
+          <div class="addr-label">ou digite no navegador do celular:</div>
+          <div id="addr" class="addr"></div>
+        </div>
+        <div id="offline" class="offline" hidden>
+          <strong>Sem conexão com a rede</strong>
+          Conecte a TV Box no Wi-Fi (ou no cabo) e volte para esta tela.
+        </div>
+      </section>
+    </main>
+
+    <script src="qrcode.js"></script>
+    <script>
+      var $ = function (id) { return document.getElementById(id); };
+      var retry;
+
+      function drawQr(text) {
+        var qr = qrcode(0, 'M');
+        qr.addData(text);
+        qr.make();
+        var n = qr.getModuleCount();
+        var d = '';
+        for (var r = 0; r < n; r++)
+          for (var c = 0; c < n; c++) if (qr.isDark(r, c)) d += 'M' + c + ' ' + r + 'h1v1h-1z';
+        $('qr').innerHTML =
+          '<svg viewBox="0 0 ' + n + ' ' + n + '" shape-rendering="crispEdges"><path fill="#000" d="' + d + '"/></svg>';
+      }
+
+      /** Chamado pelo app (Java) com { address, last }. */
+      window.setup = function (data) {
+        var online = !!data.address;
+        $('qr').hidden = !online;
+        $('addr-box').hidden = !online;
+        $('offline').hidden = online;
+        if (online) {
+          drawQr(data.address);
+          $('addr').textContent = data.address.replace(/^http:\/\//, '');
+        }
+
+        // sem rede: pergunta de novo daqui a pouco (o Wi-Fi pode voltar)
+        clearTimeout(retry);
+        if (!online) retry = setTimeout(function () { location.href = 'app://refresh'; }, 4000);
+
+        var host = '';
+        try { host = data.last ? new URL(data.last).host : ''; } catch (e) {}
+        $('last').hidden = !host;
+        $('last-host').textContent = host;
+        if (host) $('reconnect').focus();
+      };
+
+      $('reconnect').onclick = function () { location.href = 'app://reconnect'; };
+
+      // a transmissão é só H.264: avisa logo se o navegador interno não decodifica
+      (function () {
+        var caps = window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities && RTCRtpReceiver.getCapabilities('video');
+        if (!caps) return;
+        var ok = caps.codecs.some(function (c) { return c.mimeType.toLowerCase() === 'video/h264'; });
+        $('nocodec').hidden = ok;
+      })();
+    </script>
+  </body>
+</html>

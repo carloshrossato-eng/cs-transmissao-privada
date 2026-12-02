@@ -107,6 +107,8 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
 
   let publicUrl: string | null = cfg.provider === 'cloudflare-named' ? `https://${cfg.hostname}` : null;
   let registered = false;
+  /** Últimas linhas do cloudflared, para o log quando ele fecha sozinho. */
+  const tail: string[] = [];
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -121,6 +123,8 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
         while ((idx = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, idx);
           buf = buf.slice(idx + 1);
+          tail.push(line.trim().slice(0, 300));
+          if (tail.length > 8) tail.shift();
           if (!publicUrl) {
             const m = QUICK_URL_RE.exec(line);
             if (m) publicUrl = m[0];
@@ -140,7 +144,16 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
       });
       child.once('exit', (code) => {
         clearTimeout(timer);
-        reject(new TunnelError('EXITED', `O cloudflared fechou antes de abrir o túnel (código ${code}).`));
+        if (!(publicUrl && registered)) log('cloudflared-exited', { code, last: tail.filter(Boolean) });
+        const rateLimited = tail.some((l) => /status 429|too many requests/i.test(l));
+        reject(
+          new TunnelError(
+            'EXITED',
+            rateLimited
+              ? 'O Cloudflare recusou criar um link novo agora (muitas tentativas seguidas). Espere uns 10 minutos e tente de novo.'
+              : `O cloudflared fechou antes de abrir o túnel (código ${code}).`,
+          ),
+        );
       });
     });
   } catch (e) {

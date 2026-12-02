@@ -74,9 +74,9 @@ const store = {
 
 /* ---------------- Estado ---------------- */
 
-type ViewState = 'connecting' | 'waiting' | 'live' | 'paused' | 'away' | 'unstable' | 'reconnecting' | 'ended' | 'full' | 'invalid' | 'error';
+type ViewState = 'connecting' | 'waiting' | 'live' | 'paused' | 'away' | 'unstable' | 'reconnecting' | 'ended' | 'full' | 'invalid' | 'unsupported' | 'error';
 
-const TERMINAL: ViewState[] = ['ended', 'full', 'invalid', 'error'];
+const TERMINAL: ViewState[] = ['ended', 'full', 'invalid', 'unsupported', 'error'];
 
 const VIEW: Record<ViewState, { badge: string; cls: string; title?: string; text?: string; icon?: keyof typeof ICONS; spin?: boolean }> = {
   connecting: { badge: 'Conectando', cls: '', title: 'Conectando…', text: 'Abrindo a transmissão.', icon: 'loader', spin: true },
@@ -89,6 +89,13 @@ const VIEW: Record<ViewState, { badge: string; cls: string; title?: string; text
   ended: { badge: 'Encerrada', cls: 'badge-danger', title: 'Transmissão encerrada', text: 'A sessão foi encerrada. Este link não funciona mais.', icon: 'stop' },
   full: { badge: 'Sala cheia', cls: 'badge-danger', title: 'Sala cheia', text: 'O limite de espectadores desta transmissão foi atingido. Tente de novo daqui a pouco.', icon: 'users' },
   invalid: { badge: 'Link inválido', cls: 'badge-danger', title: 'Link inválido ou expirado', text: 'Peça um link novo para quem está transmitindo.', icon: 'link' },
+  unsupported: {
+    badge: 'Sem suporte',
+    cls: 'badge-danger',
+    title: 'Este aparelho não toca o vídeo',
+    text: 'O navegador daqui não decodifica vídeo H.264, o formato da transmissão. Tente pelo Chrome atualizado, ou em outro celular ou computador.',
+    icon: 'alert',
+  },
   error: { badge: 'Erro', cls: 'badge-danger', title: 'Não foi possível conectar', text: 'Verifique sua internet e tente de novo.', icon: 'alert' },
 };
 
@@ -584,8 +591,16 @@ retryBtn.onclick = () => {
 
 /* ---------------- Início ---------------- */
 
+/** A transmissão é só H.264 (codificada uma vez na placa de vídeo): sem decodificador, não há imagem. */
+function supportsH264(): boolean {
+  const caps = typeof RTCRtpReceiver !== 'undefined' ? RTCRtpReceiver.getCapabilities?.('video') : null;
+  if (!caps) return true; // navegador não informa: tenta mesmo assim
+  return caps.codecs.some((c) => c.mimeType.toLowerCase() === 'video/h264');
+}
+
 syncMute();
 if (!ROOM_ID_RE.test(roomId)) setState('invalid');
+else if (!supportsH264()) setState('unsupported');
 else connect();
 
 // exposto só para os testes e2e

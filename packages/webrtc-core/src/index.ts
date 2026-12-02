@@ -174,3 +174,24 @@ export function formatQuality(s: Pick<StatsSample, 'width' | 'height' | 'fps' | 
   const mbps = (s.bitrateKbps / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1, minimumFractionDigits: 1 });
   return `${s.width}×${s.height} · ${s.fps} fps · ${mbps} Mbps`;
 }
+
+/**
+ * Normaliza o nível H.264 da resposta de um espectador para o que o relay ofereceu.
+ *
+ * Com `level-asymmetry-allowed=1` o nível pode diferir entre os lados (RFC 6184 §8.2.2),
+ * mas o werift compara `profile-level-id` como texto: um aparelho que responde
+ * "42e015" (nível 2.1, emulador) ou "42e033" (nível 5.1, TV Box 4K) seria recusado
+ * mesmo decodificando o perfil Baseline. Aqui só o nível é trocado — o perfil
+ * (Baseline × Constrained Baseline) é preservado.
+ */
+export function normalizeH264AnswerLevels(sdp: string, baseline = '42001f', constrained = '42e01f'): string {
+  return sdp.replace(/^(a=fmtp:\d+ .*)$/gm, (line) => {
+    if (!/level-asymmetry-allowed=1/.test(line)) return line;
+    return line.replace(/profile-level-id=([0-9a-f]{6})/i, (whole, id: string) => {
+      const profileIdc = parseInt(id.slice(0, 2), 16);
+      const iop = parseInt(id.slice(2, 4), 16);
+      if (profileIdc !== 0x42) return whole; // só Baseline (é o que o relay envia)
+      return `profile-level-id=${iop & 0x40 ? constrained : baseline}`;
+    });
+  });
+}

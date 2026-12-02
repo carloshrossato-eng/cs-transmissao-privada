@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Abrindo a transmissão</title>
+    <link rel="stylesheet" href="tokens.css" />
+    <style>
+      html, body { height: 100%; overflow: hidden; }
+      body { display: grid; place-items: center; font-size: 3vh; text-align: center; }
+      .card { max-width: 110vh; padding: 0 6vw; display: grid; justify-items: center; gap: 2.4vh; }
+      .spin { width: 7vh; height: 7vh; border-radius: 50%; border: 0.7vh solid var(--surface-3); border-top-color: var(--accent); animation: r 0.9s linear infinite; }
+      @keyframes r { to { transform: rotate(360deg); } }
+      h1 { margin: 1vh 0 0; font-size: 4.6vh; font-weight: var(--fw-bold); }
+      p { margin: 0; color: var(--text-muted); }
+      .hint { color: var(--text); font-weight: var(--fw-medium); margin-top: 1.6vh; }
+      .btn { min-height: 7vh; padding: 0 3.2vh; font-size: 2.8vh; border-radius: 1.2vh; margin-top: 1.6vh; }
+      .btn:focus { outline: none; box-shadow: 0 0 0 0.6vh rgba(79, 140, 255, 0.75); }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div id="spin" class="spin" aria-hidden="true"></div>
+      <h1 id="title">Abrindo a transmissão…</h1>
+      <p id="text">O link ainda não respondeu. Tentando de novo em <span id="secs">5</span> s.</p>
+      <button id="again" class="btn btn-primary" hidden>Tentar de novo</button>
+      <p class="hint">Aperte Voltar no controle para usar outro link.</p>
+    </div>
+    <script>
+      // ?n=tentativa&max=limite — quem conta é o app (Java)
+      var q = new URLSearchParams(location.search);
+      var n = Number(q.get('n')) || 1;
+      var max = Number(q.get('max')) || 36;
+      var again = document.getElementById('again');
+      again.onclick = function () { location.href = 'app://retry?reset=1'; };
+
+      if (n >= max) {
+        document.getElementById('spin').hidden = true;
+        document.getElementById('title').textContent = 'Não foi possível abrir a transmissão';
+        document.getElementById('text').textContent =
+          'Confira se quem transmite ainda está ao vivo e se a internet da TV Box está funcionando.';
+        again.hidden = false;
+        again.focus();
+      } else {
+        var left = 5;
+        var secs = document.getElementById('secs');
+        var t = setInterval(function () {
+          left--;
+          secs.textContent = String(left);
+          if (left <= 0) {
+            clearInterval(t);
+            location.href = 'app://retry';
+          }
+        }, 1000);
+      }
+    </script>
+  </body>
+</html>
