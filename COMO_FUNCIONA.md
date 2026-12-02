@@ -48,7 +48,9 @@ Existem dois caminhos.
 - Ao clicar em *Iniciar sessão*, o app abre um servidor minúsculo **dentro do seu PC**, que só escuta em `127.0.0.1`. Por isso nenhuma porta fica aberta no seu roteador ou firewall.
 - O `cloudflared`, um programa oficial da Cloudflare que vem junto com o app, cria um endereço público aleatório, como `https://palavras-aleatorias.trycloudflare.com`. É gratuito e não precisa de conta.
 - O link enviado ao amigo é esse endereço mais um código de sala secreto, por exemplo `…trycloudflare.com/r/Xy7…`.
-- Ao clicar em *Encerrar*, o túnel fecha e o endereço deixa de existir: o link morre na hora.
+- O túnel já começa a subir quando o app abre, então o link aparece na hora ao clicar em *Iniciar sessão*. Depois de 30 min com o app aberto sem transmitir, o túnel fecha sozinho (e sobe de novo no próximo início).
+- Ao clicar em *Encerrar*, a sala deixa de existir: o link (com o código secreto da sala) morre na hora. Cada sessão nova tem um código novo.
+- Antes de mostrar o link, o app confere se ele já funciona perguntando direto ao DNS público da Cloudflare/Google. Assim o PC e o roteador não guardam um "esse endereço não existe" enquanto ele ainda está sendo criado, e a TV Box/celular da mesma rede abrem de primeira.
 
 **2. O vídeo e o áudio vão direto do seu PC para o do amigo (P2P, via WebRTC).** Eles **não passam** pela Cloudflare nem por nenhum servidor, e vão criptografados (DTLS/SRTP).
 
@@ -57,11 +59,11 @@ Existem dois caminhos.
 ## O que acontece, passo a passo
 
 1. Você abre o app e escolhe a fonte. Como o CS2 roda protegido pelo anti-cheat, a janela dele não aparece, e o app usa o **monitor** ("Tela cheia"). No CS2, use *Tela cheia em janela*.
-2. *Iniciar sessão*: o app sobe a sinalização local, cria uma sala com código aleatório de 128 bits e abre o túnel. Em ~10–20 s o link aparece com o botão **Copiar**.
+2. *Iniciar sessão*: o app sobe a sinalização local, cria uma sala com código aleatório de 128 bits e usa o túnel que já estava pronto: o link aparece na hora com o botão **Copiar** (~10–20 s se o túnel ainda estiver subindo).
 3. O amigo abre o link. A página dele conversa com o seu app pelo túnel e combina a conexão direta (oferta/resposta WebRTC e candidatos de rede).
 4. A conexão direta se forma e o vídeo começa, normalmente em 3–4 s.
 5. Se você ligar *Transmitir áudio do jogo*, um componente nativo (`audio-helper.exe`) usa um recurso do Windows que grava o som de **um processo só** (o `cs2.exe`) e manda esse som junto com o vídeo.
-6. *Pausar* para de capturar e o amigo vê "Pausado". *Encerrar* derruba tudo e invalida o link.
+6. *Pausar* para de capturar e o amigo vê "Pausado". *Encerrar* para a transmissão e invalida o link.
 
 ## Peças do sistema
 

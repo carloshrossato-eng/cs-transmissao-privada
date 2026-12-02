@@ -12,7 +12,7 @@ Transmite a janela do Counter-Strike 2 para **um** amigo, que assiste pelo naveg
 2. No CS2, use o modo de vídeo **Tela cheia em janela**. Em tela cheia exclusiva a captura pode ficar preta.
 3. No app, escolha a janela do CS2, ajuste a qualidade e, se quiser, ligue “Transmitir áudio do jogo”.
 4. **Iniciar sessão**. Copie o link e mande para o amigo; ele abre no Chrome, Edge ou Firefox.
-5. **Encerrar** derruba o link na hora.
+5. **Encerrar** invalida o link na hora. O túnel da Cloudflare já sobe quando o app abre (o link sai na hora) e fecha sozinho após 30 min sem transmitir.
 
 Se a conexão direta falhar entre as duas redes (CGNAT, 4G, rede corporativa), configure um TURN em **Configurações → Rede**.
 

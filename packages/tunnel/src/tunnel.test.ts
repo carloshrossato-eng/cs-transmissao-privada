@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { startTunnel, getLanIp, TunnelError, type Tunnel } from './index';
+import { startTunnel, getLanIp, waitHealthy, TunnelError, type Tunnel } from './index';
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-cloudflared.mjs');
 const cfg = { provider: 'cloudflare-quick' as const, cloudflaredPath: process.execPath, argsPrefix: [fake] };
@@ -80,5 +80,33 @@ describe('outros provedores', () => {
     if (!getLanIp()) return;
     t = await startTunnel({ provider: 'lan' }, 5555);
     expect(t.publicUrl).toMatch(/^http:\/\/\d+\.\d+\.\d+\.\d+:5555$/);
+  });
+});
+
+describe('checagem de saúde sem "envenenar" o DNS da rede', () => {
+  it('espera o DNS público ter o endereço e testa pelo IP, sem usar o DNS do sistema', async () => {
+    let asks = 0;
+    const calls: string[] = [];
+    const ok = await waitHealthy('https://novo.trycloudflare.com', 10_000, undefined, {
+      resolve: async () => (++asks < 3 ? [] : ['104.16.1.1']),
+      getVia: async (ip, u) => (calls.push(`${ip} ${u.hostname}${u.pathname}`), 200),
+      get: async () => {
+        throw new Error('não deveria usar o DNS do sistema');
+      },
+    });
+    expect(ok).toBe(true);
+    expect(asks).toBe(3);
+    expect(calls).toEqual(['104.16.1.1 novo.trycloudflare.com/healthz']);
+  });
+
+  it('DoH bloqueado: cai para o DNS do sistema', async () => {
+    let plain = 0;
+    const ok = await waitHealthy('https://x.trycloudflare.com', 10_000, undefined, {
+      resolve: async () => 'unavailable',
+      getVia: async () => 0,
+      get: async () => (++plain, 200),
+    });
+    expect(ok).toBe(true);
+    expect(plain).toBe(1);
   });
 });

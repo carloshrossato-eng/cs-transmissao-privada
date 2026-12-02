@@ -1,5 +1,6 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { readFile, writeFile, rm } from 'node:fs/promises';
+import https from 'node:https';
 import os from 'node:os';
 
 export type TunnelProvider = 'cloudflare-quick' | 'cloudflare-named' | 'lan' | 'none';
@@ -27,6 +28,8 @@ export interface StartOptions {
   healthCheckMs?: number;
   /** Arquivo onde o PID do cloudflared é gravado (para limpar órfãos após crash). */
   pidFile?: string;
+  /** Chamado assim que o cloudflared é iniciado (para poder matá-lo se o app fechar no meio). */
+  onSpawn?: (pid: number) => void;
   /** Chamado assim que a URL pública é conhecida (antes da checagem de saúde). */
   onUrl?: (url: string) => void;
   log?: (event: string, data?: Record<string, unknown>) => void;
@@ -82,6 +85,7 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
   } catch (e) {
     throw new TunnelError('SPAWN_FAILED', `Não foi possível iniciar o cloudflared: ${(e as Error).message}`);
   }
+  if (child.pid) opts.onSpawn?.(child.pid);
   if (opts.pidFile && child.pid) await writeFile(opts.pidFile, String(child.pid)).catch(() => {});
 
   const downCbs: Array<(r: string) => void> = [];
@@ -185,23 +189,82 @@ function staticTunnel(provider: TunnelProvider, publicUrl: string): Tunnel {
   return { provider, publicUrl, verified: true, onDown: () => {}, stop: async () => {} };
 }
 
-async function waitHealthy(url: string, maxMs: number, aborted: () => boolean = () => false): Promise<boolean> {
+/**
+ * Espera o /healthz responder pela URL pública.
+ *
+ * O endereço novo do Cloudflare leva alguns segundos para existir no DNS. Se o PC perguntar
+ * ao DNS do sistema antes disso, o Windows E o roteador guardam a resposta "não existe" por
+ * minutos, e a TV Box/celular na mesma rede herdam essa resposta (ficam em "Abrindo…").
+ * Por isso a consulta vai direto ao DNS público da Cloudflare/Google (DNS over HTTPS) e o
+ * teste conecta no IP obtido — o DNS do sistema só é usado se o DoH estiver bloqueado.
+ */
+export interface HealthDeps {
+  /** IPs do host via DoH: [] se ainda não existe, 'unavailable' se o DoH não responde. */
+  resolve(host: string): Promise<string[] | 'unavailable'>;
+  /** GET https://host/healthz conectando no IP dado (SNI e Host = host). Devolve o status. */
+  getVia(ip: string, url: URL): Promise<number>;
+  /** GET normal (DNS do sistema). */
+  get(url: URL): Promise<number>;
+}
+
+export async function waitHealthy(url: string, maxMs: number, aborted: () => boolean = () => false, deps: HealthDeps = defaultHealthDeps): Promise<boolean> {
   if (maxMs <= 0) return false;
   const deadline = Date.now() + maxMs;
+  const u = new URL('/healthz', url);
+  let dohDown = 0;
   while (Date.now() < deadline && !aborted()) {
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 3000);
-      const res = await fetch(`${url}/healthz`, { signal: ctrl.signal, cache: 'no-store' });
-      clearTimeout(t);
-      if (res.ok) return true;
+      const ips = dohDown >= 2 ? 'unavailable' : await deps.resolve(u.hostname);
+      if (ips === 'unavailable') {
+        dohDown++;
+        if (dohDown >= 2 && (await deps.get(u)) === 200) return true;
+      } else if (ips.length && (await deps.getVia(ips[0]!, u)) === 200) return true;
     } catch {
-      /* DNS ainda propagando */
+      /* ainda subindo */
     }
     await delay(1000);
   }
   return false;
 }
+
+const DOH = ['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve'];
+
+const defaultHealthDeps: HealthDeps = {
+  async resolve(host) {
+    for (const ep of DOH) {
+      try {
+        const res = await fetch(`${ep}?name=${encodeURIComponent(host)}&type=A`, {
+          headers: { accept: 'application/dns-json' },
+          signal: AbortSignal.timeout(3000),
+        });
+        if (!res.ok) continue;
+        const j = (await res.json()) as { Answer?: Array<{ type: number; data: string }> };
+        return (j.Answer ?? []).filter((a) => a.type === 1).map((a) => a.data);
+      } catch {
+        /* tenta o próximo */
+      }
+    }
+    return 'unavailable';
+  },
+  getVia(ip, url) {
+    return new Promise((resolve, reject) => {
+      const req = https.request(
+        { host: ip, servername: url.hostname, port: 443, path: url.pathname, method: 'GET', headers: { host: url.hostname }, timeout: 3000 },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('timeout', () => req.destroy(new Error('timeout')));
+      req.on('error', reject);
+      req.end();
+    });
+  },
+  async get(url) {
+    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    return res.status;
+  },
+};
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

@@ -89,10 +89,9 @@ process.on('unhandledRejection', (e) => log('unhandled-rejection', { message: St
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let selectedSourceId: string | null = null;
-let signaling: SignalingServer | null = null;
-let tunnel: Tunnel | null = null;
 let allowedOrigins: string[] = [];
 let currentRoomId: string | null = null;
+let quitting = false;
 let currentIce: IceServer[] = [];
 /** Uma captura (um helper) por faixa de áudio. */
 const audioProbe = new AudioCapture(audioHelperPath, log);
@@ -142,8 +141,10 @@ function buildIceServers(label: string): IceServer[] {
  * um cloudflared apontando para uma porta já fechada (o que gera "502 Bad Gateway").
  */
 const liveTunnels = new Set<Tunnel>();
+/** cloudflared iniciados que ainda estão abrindo o túnel. */
+const startingPids = new Set<number>();
 function savePids() {
-  const pids = [...liveTunnels].map((t) => t.pid).filter(Boolean);
+  const pids = [...[...liveTunnels].map((t) => t.pid), ...startingPids].filter(Boolean);
   try {
     if (pids.length) writeFileSync(pidFile(), pids.join('\n'));
     else rmSync(pidFile(), { force: true });
@@ -161,17 +162,99 @@ async function stopTunnel(t: Tunnel) {
 let sessionGen = 0;
 class Cancelled extends Error {}
 
-async function openTunnel(port: number, gen: number): Promise<Tunnel> {
+/* ---------------- Túnel pronto antes da sessão ---------------- */
+
+/**
+ * Sinalização + túnel ficam de pé entre as sessões: o cloudflared já sobe quando o app abre,
+ * e "Iniciar sessão" só cria a sala (o link aparece na hora). Parado, o cloudflared quase não
+ * gasta nada (memória e um "estou vivo" de vez em quando, em prioridade baixa). Depois de
+ * 30 min sem transmitir, ele é fechado; no próximo início sobe de novo.
+ * "Encerrar" invalida o link na hora: a sala (código secreto do link) deixa de existir.
+ */
+interface Infra {
+  key: string;
+  sig: SignalingServer;
+  tunnel: Tunnel | null;
+}
+let infra: Infra | null = null;
+let infraPromise: Promise<Infra> | null = null;
+let infraPendingKey = '';
+let infraGen = 0;
+const WARM_IDLE_MS = 30 * 60_000;
+let idleTimer: NodeJS.Timeout | undefined;
+let unsubHost: (() => void) | null = null;
+
+function infraKey(cfg: TunnelConfig): string {
+  return cfg.provider === 'cloudflare-named' ? `named:${cfg.hostname}:${cfg.token}` : cfg.provider;
+}
+function currentInfraKey(): string {
+  try {
+    return infraKey(tunnelConfig());
+  } catch {
+    return '';
+  }
+}
+
+async function ensureInfra(): Promise<Infra> {
+  const cfg = tunnelConfig();
+  const key = infraKey(cfg);
+  if (infra && infra.key === key && infra.tunnel) return infra;
+  if (infraPromise && infraPendingKey === key) return infraPromise;
+  await shutdownInfra();
+  const gen = ++infraGen;
+  const p = (async () => {
+    const sig = await createSignalingServer({
+      host: cfg.provider === 'lan' ? '0.0.0.0' : '127.0.0.1',
+      viewerDir,
+      getAllowedOrigins: () => allowedOrigins,
+      roomTtlMs: ROOM_TTL_S * 1000,
+      log,
+    });
+    if (gen !== infraGen) {
+      await sig.close().catch(() => {});
+      throw new Cancelled();
+    }
+    const inf: Infra = { key, sig, tunnel: null };
+    infra = inf;
+    inf.tunnel = await openTunnel(cfg, inf, gen);
+    return inf;
+  })();
+  infraPromise = p;
+  infraPendingKey = key;
+  try {
+    return await p;
+  } finally {
+    if (infraPromise === p) {
+      infraPromise = null;
+      infraPendingKey = '';
+    }
+  }
+}
+
+async function openTunnel(cfg: TunnelConfig, inf: Infra, gen: number): Promise<Tunnel> {
+  const port = inf.sig.port;
   // O host público precisa ser aceito JÁ durante a checagem de saúde do túnel.
-  const t = await startTunnel(tunnelConfig(), port, {
-    log,
-    onUrl: (url) => {
-      if (gen === sessionGen) allowedOrigins = [new URL(url).origin, `http://127.0.0.1:${port}`];
-    },
-  });
+  let pid = 0;
+  let t: Tunnel;
+  try {
+    t = await startTunnel(cfg, port, {
+      log,
+      healthCheckMs: 20_000,
+      onSpawn: (p) => {
+        pid = p;
+        startingPids.add(p);
+        savePids();
+      },
+      onUrl: (url) => {
+        if (gen === infraGen) allowedOrigins = [new URL(url).origin, `http://127.0.0.1:${port}`];
+      },
+    });
+  } finally {
+    startingPids.delete(pid);
+  }
   liveTunnels.add(t);
   savePids();
-  if (gen !== sessionGen) {
+  if (gen !== infraGen) {
     await stopTunnel(t);
     throw new Cancelled();
   }
@@ -179,45 +262,96 @@ async function openTunnel(port: number, gen: number): Promise<Tunnel> {
   t.onDown((reason) => {
     liveTunnels.delete(t);
     savePids();
-    void onTunnelDown(t, reason);
+    void onTunnelDown(inf, t, reason);
   });
   return t;
 }
 
-async function onTunnelDown(t: Tunnel, reason: string) {
-  if (tunnel !== t || !signaling || !currentRoomId) return;
+async function onTunnelDown(inf: Infra, t: Tunnel, reason: string) {
+  if (infra !== inf || inf.tunnel !== t) return;
   log('tunnel-down', { reason });
-  const gen = sessionGen;
+  inf.tunnel = null;
+  if (!currentRoomId) return; // sem transmissão: sobe de novo só no próximo início
+  const gen = infraGen;
   try {
-    tunnel = await openTunnel(signaling.port, gen);
-    win?.webContents.send('tunnel:event', { type: 'changed', viewerUrl: `${tunnel.publicUrl}${currentPath}` });
+    inf.tunnel = await openTunnel(tunnelConfig(), inf, gen);
+    win?.webContents.send('tunnel:event', { type: 'changed', viewerUrl: `${inf.tunnel.publicUrl}${currentPath}` });
   } catch (e) {
     if (e instanceof Cancelled) return;
-    tunnel = null;
     win?.webContents.send('tunnel:event', { type: 'failed', message: (e as Error).message });
   }
 }
 
+async function shutdownInfra() {
+  infraGen++;
+  clearTimeout(idleTimer);
+  const inf = infra;
+  infra = null;
+  infraPromise = null;
+  infraPendingKey = '';
+  allowedOrigins = [];
+  // encerra TODOS os túneis vivos, não só o "atual"
+  const tunnels = [...liveTunnels];
+  // túnel ainda abrindo (ex.: fechou o app logo depois de abrir): encerra o cloudflared também
+  for (const pid of startingPids) {
+    try {
+      process.kill(pid);
+    } catch {
+      /* já saiu */
+    }
+  }
+  startingPids.clear();
+  if (inf) await inf.sig.close().catch(() => {});
+  await Promise.all(tunnels.map(stopTunnel));
+  if (inf || tunnels.length) log('infra-stopped', { tunnels: tunnels.length });
+}
+
+/** Sobe o túnel do Cloudflare antes de alguém clicar em "Iniciar sessão". */
+function warmUp() {
+  if (quitting || currentRoomId) return;
+  let cfg: TunnelConfig;
+  try {
+    cfg = tunnelConfig();
+  } catch {
+    return; // túnel nomeado sem configuração: espera o usuário
+  }
+  if (cfg.provider !== 'cloudflare-quick' && cfg.provider !== 'cloudflare-named') return; // LAN/local já são instantâneos
+  const t0 = Date.now();
+  ensureInfra()
+    .then((inf) => {
+      log('infra-warm', { ms: Date.now() - t0, verified: inf.tunnel?.verified });
+      scheduleIdle();
+    })
+    .catch((e) => {
+      if (!(e instanceof Cancelled)) log('infra-warm-failed', { code: (e as TunnelError).code ?? 'ERR' });
+    });
+}
+
+function scheduleIdle() {
+  clearTimeout(idleTimer);
+  if (currentRoomId || !infra) return;
+  idleTimer = setTimeout(() => {
+    if (currentRoomId) return;
+    log('infra-idle');
+    void shutdownInfra();
+  }, WARM_IDLE_MS);
+}
+
+/* ---------------- Sessão ---------------- */
+
 async function startSession(): Promise<Result<SessionInfo>> {
   await endSession();
   const gen = ++sessionGen;
+  clearTimeout(idleTimer);
   const check = () => {
     if (gen !== sessionGen) throw new Cancelled();
   };
   try {
-    const provider = tunnelConfig().provider;
-    const sig = await createSignalingServer({
-      host: provider === 'lan' ? '0.0.0.0' : '127.0.0.1',
-      viewerDir,
-      getAllowedOrigins: () => allowedOrigins,
-      roomTtlMs: ROOM_TTL_S * 1000,
-      log,
-    });
-    if (gen !== sessionGen) {
-      await sig.close();
-      throw new Cancelled();
-    }
-    signaling = sig;
+    const t0 = Date.now();
+    const inf = await ensureInfra();
+    check();
+    const sig = inf.sig;
+    const tunnel = inf.tunnel!;
     // Repetidor: os espectadores conectam nele, não no navegador do app.
     const r = new Relay({
       getIceServers: () => currentIce,
@@ -227,14 +361,14 @@ async function startSession(): Promise<Result<SessionInfo>> {
       log,
     });
     relay = r;
-    sig.onHostMessage((m) => {
+    unsubHost = sig.onHostMessage((m) => {
       if (m.type === 'peer-joined') void r.addViewer(m.viewerId).catch((e) => log('viewer-add-error', { message: String(e?.message ?? e) }));
       else if (m.type === 'peer-left') r.removeViewer(m.viewerId);
       else if (m.type === 'answer') void r.onAnswer(m.viewerId, m.sdp);
       else if (m.type === 'ice') void r.onIce(m.viewerId, m.candidate);
       else if (m.type === 'room-closed') {
         win?.webContents.send('signal:message', m);
-        if (signaling === sig) void endSession();
+        if (relay === r) void endSession();
       }
     });
     const { roomId, path: roomPath } = sig.createRoom(() => currentIce, {
@@ -243,9 +377,7 @@ async function startSession(): Promise<Result<SessionInfo>> {
     currentPath = roomPath;
     currentRoomId = roomId;
     currentIce = buildIceServers(roomId);
-    tunnel = await openTunnel(sig.port, gen);
-    check();
-    log('session-started', { provider: tunnel.provider, verified: tunnel.verified });
+    log('session-started', { provider: tunnel.provider, verified: tunnel.verified, ms: Date.now() - t0 });
     // "só o jogo": avisa o renderer sempre que a janela ativa muda
     focusWatcher.start((f) => win?.webContents.send('focus:changed', f));
     return {
@@ -264,7 +396,10 @@ async function startSession(): Promise<Result<SessionInfo>> {
       log('session-start-cancelled');
       return { ok: false, error: 'Início cancelado.' };
     }
-    if (gen === sessionGen) await endSession();
+    if (gen === sessionGen) {
+      await endSession();
+      await shutdownInfra(); // começa do zero na próxima tentativa
+    }
     const err = e as Error;
     let msg = err.message;
     if (e instanceof TunnelError && e.code === 'SPAWN_FAILED')
@@ -278,27 +413,23 @@ async function startSession(): Promise<Result<SessionInfo>> {
   }
 }
 
+/** Encerra a transmissão: o link da sala morre na hora; o túnel fica pronto para a próxima. */
 async function endSession() {
   sessionGen++; // cancela qualquer início ainda em andamento
-  const s = signaling;
-  const tunnels = [...liveTunnels];
   const r = relay;
   relay = null;
   await r?.close().catch(() => {});
-  signaling = null;
-  tunnel = null;
+  unsubHost?.();
+  unsubHost = null;
+  const had = !!currentRoomId;
+  if (had) infra?.sig.closeRoom('ended');
   currentRoomId = null;
-  allowedOrigins = [];
   stopAudio();
   focusWatcher.stop();
-  if (s) {
-    s.closeRoom('ended');
-    await s.close().catch(() => {});
-  }
-  // encerra TODOS os túneis vivos, não só o "atual"
-  await Promise.all(tunnels.map(stopTunnel));
-  if (s || tunnels.length) log('session-ended', { tunnels: tunnels.length });
+  if (had) log('session-ended');
+  scheduleIdle();
 }
+
 
 /* ---------------- Fontes de captura ---------------- */
 
@@ -453,7 +584,7 @@ function registerIpc() {
   });
   handle('audio:windows', () => audioProbe.listWindows([process.pid]));
   handle('audio:start', async (e, slot: unknown, hwnd: unknown): Promise<Result<null>> => {
-    if (!signaling) return { ok: false, error: 'Inicie a sessão antes de ligar o áudio.' };
+    if (!relay) return { ok: false, error: 'Inicie a sessão antes de ligar o áudio.' };
     if (typeof slot !== 'string' || !AUDIO_SLOT_RE.test(slot)) return { ok: false, error: 'Faixa inválida.' };
     stopAudio(slot);
     const cap = new AudioCapture(audioHelperPath, log);
@@ -477,7 +608,11 @@ function registerIpc() {
         if (typeof v === 'string' && v.length <= 4096) sec[k] = v;
       }
     }
-    return saveSettings(patch as any, sec);
+    const before = currentInfraKey();
+    const saved = saveSettings(patch as any, sec);
+    // mudou o túnel (ex.: rápido → nomeado): troca o que está pronto, se não estiver transmitindo
+    if (!currentRoomId && currentInfraKey() !== before) void shutdownInfra().then(warmUp);
+    return saved;
   });
   handle('clipboard:write', (_e, text: unknown) => {
     if (typeof text === 'string' && text.length <= 2048) clipboard.writeText(text);
@@ -530,6 +665,7 @@ app.whenReady().then(async () => {
   createWindow();
   setupTray();
   lowerPriority();
+  warmUp();
   setInterval(lowerPriority, 15_000);
 });
 
@@ -540,11 +676,12 @@ app.on('second-instance', () => {
   }
 });
 
-let quitting = false;
 app.on('before-quit', (e) => {
   if (quitting) return;
   e.preventDefault();
   quitting = true;
-  void endSession().finally(() => app.quit());
+  void endSession()
+    .then(shutdownInfra)
+    .finally(() => app.quit());
 });
 app.on('window-all-closed', () => app.quit());
