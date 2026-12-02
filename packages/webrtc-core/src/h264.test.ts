@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -99,7 +99,7 @@ describe('H.264 por DataChannel + MP4 fragmentado', () => {
     const es = path.join(dir, 'in.h264');
     // Baseline, 1280x720 (altura recortada de 736), quadro-chave só no começo, como o WebRTC
     execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30', '-frames:v', '60', '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '1000', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', es]);
-    const raw = new Uint8Array(execFileSync('cat', [es]));
+    const raw = new Uint8Array(readFileSync(es));
     const pkts = packetize(annexBFrames(splitAnnexB(raw)));
 
     const dep = new H264Depacketizer();
