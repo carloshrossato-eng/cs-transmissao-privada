@@ -33,16 +33,18 @@ const appLog = path.join(process.env.APPDATA ?? '', 'cs-transmissao-privada', 'a
 const logStart = existsSync(appLog) ? statSync(appLog).size : 0;
 
 // 1. Janela de teste com animação e um tom baixo
+// SMOKE_4X3=1: janela de teste quase quadrada, para conferir a opção 'Esticar imagem 4:3' da TV
+const PW = process.env.SMOKE_4X3 ? 960 : 1280;
 const patternBrowser = await chromium.launch({
   channel: 'chrome',
   headless: false,
   ignoreDefaultArgs: ['--mute-audio'],
-  args: ['--window-size=1280,760', '--autoplay-policy=no-user-gesture-required'],
+  args: [`--window-size=${PW},760`, '--autoplay-policy=no-user-gesture-required'],
 });
-const pattern = await patternBrowser.newPage({ viewport: { width: 1280, height: 720 } });
+const pattern = await patternBrowser.newPage({ viewport: { width: PW, height: 720 } });
 await pattern.setContent(`<title>${PATTERN_TITLE}</title><body style="margin:0;background:#000">
-<canvas id=c width=1280 height=720></canvas><script>
-const x=document.getElementById('c').getContext('2d');let f=0;(function d(){f++;x.fillStyle='hsl('+(f%360)+',70%,45%)';x.fillRect(0,0,1280,720);
+<canvas id=c width=${PW} height=720></canvas><script>
+const x=document.getElementById('c').getContext('2d');let f=0;(function d(){f++;x.fillStyle='hsl('+(f%360)+',70%,45%)';x.fillRect(0,0,${PW},720);
 x.fillStyle='#fff';x.font='bold 120px sans-serif';x.fillText('TESTE '+f,80,380);requestAnimationFrame(d)})();</script>`);
 
 // 2. App transmitindo a janela de teste
@@ -111,7 +113,10 @@ try {
   tvShot('tv-ao-vivo.png');
   log('faixas de áudio:', await win.evaluate(() => window.__audioDebug?.()).catch(() => 'n/a'));
 
-  // 5. Botão Voltar do controle → tela inicial com "Abrir a última transmissão"
+  // 5. Voltar uma vez só avisa ("aperte de novo"); duas vezes → tela inicial
+  execFileSync(adb, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']);
+  await sleep(700);
+  tvShot('tv-voltar-1x.png');
   execFileSync(adb, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']);
   await sleep(3000);
   tvShot('tv-voltar.png');

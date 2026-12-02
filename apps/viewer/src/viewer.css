@@ -263,3 +263,35 @@ video {
     pointer-events: auto;
   }
 }
+
+/* ---------- App da TV Box (classe "tv" no <html>) ----------
+   Menos trabalho para a GPU fraca da TV Box e jeito de app, não de site.
+   A barra de controles é de mouse: na TV o volume é o do controle remoto. */
+.tv *,
+.tv *::before,
+.tv *::after {
+  animation: none !important;
+  transition: none !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.tv .overlay-icon.spin svg {
+  animation: spin 1s linear infinite !important; /* "carregando" continua girando */
+}
+.tv .bar,
+.tv .stats,
+.tv .panel,
+.tv .unmute {
+  display: none !important;
+}
+.tv,
+.tv body {
+  overflow: hidden;
+}
+.tv ::-webkit-scrollbar {
+  display: none;
+}

@@ -550,8 +550,14 @@ function closeAll() {
 
 let statsTimer: number | undefined;
 let lastSample: StatsSample | null = null;
+/** App da TV Box (marca no user agent): sem barra nem painel na tela, então não mede nada. */
+const TV_APP = /CSTransmissaoTV\//.test(navigator.userAgent);
+// estilos do modo TV ficam no viewer.css (o CSP da página bloqueia <style> injetado pelo app)
+if (TV_APP) document.documentElement.classList.add('tv');
+
 function startStats() {
   stopStats();
+  if (TV_APP) return; // TV Box fraca: poupa o getStats() a cada segundo
   lastSample = null;
   statsTimer = window.setInterval(async () => {
     if (!pc) return;

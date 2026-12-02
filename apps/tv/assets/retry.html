@@ -7,6 +7,9 @@
     <link rel="stylesheet" href="tokens.css" />
     <style>
       html, body { height: 100%; overflow: hidden; }
+      /* jeito de app, não de site */
+      * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+      ::-webkit-scrollbar { display: none; }
       body { display: grid; place-items: center; font-size: 3vh; text-align: center; }
       .card { max-width: 110vh; padding: 0 6vw; display: grid; justify-items: center; gap: 2.4vh; }
       .spin { width: 7vh; height: 7vh; border-radius: 50%; border: 0.7vh solid var(--surface-3); border-top-color: var(--accent); animation: r 0.9s linear infinite; }
