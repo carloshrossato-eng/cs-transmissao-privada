@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Check, Copy, FileText, Info, Monitor, Pause, Play, Plus, RefreshCw, Settings as SettingsIcon, Square, Users, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, FileText, Gamepad2, Headphones, Info, Mic, Monitor, Pause, Play, Plus, RefreshCw, Settings as SettingsIcon, Square, Users, X } from 'lucide-react';
 import { MAX_AUDIO_TRACKS, VIDEO_PRESETS, type PresetId } from '@cs/protocol';
 import type { AudioWindow, SettingsView, SourceInfo } from '../shared/api';
 import { Broadcaster, MIC, type Phase, type Snapshot } from './broadcaster';
@@ -16,6 +16,48 @@ const GAME_RE = /counter-strike|cs2/i;
 /** Nome curto de um programa a partir do título da janela. */
 const shortName = (title: string) =>
   GAME_RE.test(title) ? 'Counter-Strike 2' : title.split(/ [-–—|] /).pop()!.trim().slice(0, 40) || title.slice(0, 40);
+
+/** Programas com chave própria: não se repetem em "Outros programas" (nomes de FRIENDLY no main). */
+const OWN_SWITCH_TITLES = new Set(['Counter-Strike 2', 'Discord']);
+
+interface AudioStatus {
+  tone: 'off' | 'warn' | 'ready' | 'live';
+  text: string;
+}
+
+/** Uma fonte de áudio: nome, chave Sim/Não e o que está acontecendo agora. */
+function AudioRow(p: {
+  icon: React.ReactNode;
+  title: string;
+  on: boolean;
+  disabled?: boolean;
+  onChange: (on: boolean) => void;
+  status: AudioStatus;
+  note?: string;
+}) {
+  return (
+    <div className={`audio-row${p.on ? ' is-on' : ''}`}>
+      <span className="audio-icon" aria-hidden>
+        {p.icon}
+      </span>
+      <div className="audio-text">
+        <span className="audio-title">{p.title}</span>
+        <span className={`audio-status tone-${p.status.tone}`}>
+          <span className="audio-dot" aria-hidden />
+          {p.status.text}
+        </span>
+        {p.note && <span className="audio-note">{p.note}</span>}
+      </div>
+      <label className="switch switch-yesno">
+        <span className="yesno" aria-hidden>
+          {p.on ? 'Sim' : 'Não'}
+        </span>
+        <input type="checkbox" checked={p.on} disabled={p.disabled} onChange={(e) => p.onChange(e.target.checked)} aria-label={p.title} />
+        <span className="switch-ui" aria-hidden />
+      </label>
+    </div>
+  );
+}
 
 export function App() {
   const bc = useMemo(() => new Broadcaster(), []);
@@ -66,26 +108,73 @@ export function App() {
     if (selected) void window.api.selectSource(selected);
   }, [selected]);
 
-  const allAudio = audioWindows;
+  // jogo e Discord ficam fora da lista "Outros programas" (têm chave própria)
+  const allAudio = audioWindows.filter((w) => !OWN_SWITCH_TITLES.has(w.title));
   const sendMic = settings?.sendMic ?? false;
-  /** O microfone ocupa uma das faixas de áudio. */
-  const maxPrograms = MAX_AUDIO_TRACKS - (sendMic ? 1 : 0);
+  const sendGame = settings?.sendGameAudio ?? false;
+  const sendDiscord = settings?.sendDiscordAudio ?? false;
+  /** Cada chave ligada reserva uma das 4 faixas de áudio (mesmo com o programa ainda fechado). */
+  const maxPrograms = MAX_AUDIO_TRACKS - [sendGame, sendDiscord, sendMic].filter(Boolean).length;
+
+  // Processo do jogo / do Discord: procurado de novo a cada 4 s enquanto a chave estiver ligada,
+  // para entrar sozinho quando o programa abrir (e trocar de processo se ele reiniciar).
+  const [gameId, setGameId] = useState<string | null>(null);
+  const [discordId, setDiscordId] = useState<string | null>(null);
+  useEffect(() => {
+    // chave desligada: esquece o processo (ao religar, procura de novo)
+    if (!sendGame) setGameId(null);
+    if (!sendDiscord) setDiscordId(null);
+    if (!audioSupported || (!sendGame && !sendDiscord)) return;
+    let alive = true;
+    const look = async () => {
+      const [g, d] = await Promise.all([
+        sendGame ? window.api.findAudioApp('game') : Promise.resolve(null),
+        sendDiscord ? window.api.findAudioApp('discord') : Promise.resolve(null),
+      ]);
+      if (!alive) return;
+      setGameId(g);
+      setDiscordId(d);
+    };
+    void look();
+    const t = window.setInterval(() => void look(), 4000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [audioSupported, sendGame, sendDiscord]);
 
   useEffect(() => {
     bc.setAudioSelection([
+      ...(sendGame && gameId ? [{ hwnd: gameId, name: 'Counter-Strike 2' }] : []),
+      ...(sendDiscord && discordId ? [{ hwnd: discordId, name: 'Discord' }] : []),
       ...(sendMic ? [{ hwnd: MIC, name: 'Microfone' }] : []),
       ...audioPick.slice(0, maxPrograms).flatMap((h) => {
         const w = allAudio.find((x) => x.hwnd === h);
         return w ? [{ hwnd: h, name: shortName(w.title) }] : [];
       }),
     ]);
-  }, [audioPick, allAudio, sendMic, maxPrograms, bc]);
+  }, [audioPick, allAudio, sendGame, gameId, sendDiscord, discordId, sendMic, maxPrograms, bc]);
 
   async function toggleMic(on: boolean) {
     setSettings(await window.api.saveSettings({ sendMic: on }));
   }
+  async function saveAudioSwitch(patch: { sendGameAudio?: boolean; sendDiscordAudio?: boolean }) {
+    setSettings(await window.api.saveSettings(patch));
+  }
 
   const active = snap.phase !== 'idle' && snap.phase !== 'error';
+
+  /** O que a chave está fazendo agora, em palavras. `id`: processo achado (null = programa fechado). */
+  function statusOf(on: boolean, id: string | null, closedText: string): AudioStatus {
+    if (!on) return { tone: 'off', text: 'Não vai na transmissão' };
+    if (!id) return { tone: 'warn', text: closedText };
+    if (!active) return { tone: 'ready', text: 'Pronto · vai junto quando você iniciar' };
+    if (snap.paused) return { tone: 'warn', text: 'Transmissão pausada' };
+    const slot = snap.audio.find((s) => s.hwnd === id);
+    if (!slot) return { tone: 'warn', text: 'Não conectou · veja o aviso abaixo' };
+    if (slot.state === 'starting') return { tone: 'ready', text: 'Ligando…' };
+    return { tone: 'live', text: 'Transmitindo' };
+  }
   const preset = settings?.presetId ?? '1080p30';
   const stats = snap.stats;
 
@@ -191,15 +280,35 @@ export function App() {
           </div>
 
           <div className="field">
-            <span className="label">
-              Áudio <span className="hint">só o que você escolher</span>
-            </span>
-            <label className="switch">
-              <input type="checkbox" checked={sendMic} onChange={(e) => void toggleMic(e.target.checked)} />
-              <span className="switch-ui" aria-hidden />
-              <span>Transmitir meu microfone</span>
-              {sendMic && snap.audio.some((s) => s.hwnd === MIC && s.state === 'on') && <span className="hint">ligado</span>}
-            </label>
+            <span className="label">Áudio na transmissão</span>
+            {!audioSupported && <div className="alert alert-warn">Componente de áudio ausente — reinstale o app.</div>}
+            <div className="audio-list">
+              <AudioRow
+                icon={<Gamepad2 size={18} />}
+                title="Áudio do jogo"
+                on={sendGame}
+                disabled={!audioSupported}
+                onChange={(v) => void saveAudioSwitch({ sendGameAudio: v })}
+                status={statusOf(sendGame, gameId, 'O CS2 não está aberto · entra sozinho quando abrir')}
+              />
+              <AudioRow
+                icon={<Headphones size={18} />}
+                title="Áudio do Discord"
+                on={sendDiscord}
+                disabled={!audioSupported}
+                onChange={(v) => void saveAudioSwitch({ sendDiscordAudio: v })}
+                status={statusOf(sendDiscord, discordId, 'O Discord não está aberto · entra sozinho quando abrir')}
+                note={sendDiscord ? 'Quem assiste ouve a sua call. Se ele estiver na mesma call, vai ouvir eco.' : undefined}
+              />
+              <AudioRow
+                icon={<Mic size={18} />}
+                title="Meu microfone"
+                on={sendMic}
+                onChange={(v) => void toggleMic(v)}
+                status={statusOf(sendMic, MIC, '')}
+              />
+            </div>
+            <span className="label label-sub">Outros programas</span>
             <div className="chips">
               {audioPick.map((h) => {
                 const w = allAudio.find((x) => x.hwnd === h);
@@ -222,7 +331,7 @@ export function App() {
                     onChange={(e) => e.target.value && setAudioPick((c) => [...c, e.target.value])}
                     aria-label="Adicionar áudio de um programa"
                   >
-                    <option value="">{audioPick.length ? 'Adicionar' : 'Som de um programa'}</option>
+                    <option value="">{audioPick.length ? 'Adicionar' : 'Adicionar o som de outro programa'}</option>
                     {available.map((w) => (
                       <option key={w.hwnd} value={w.hwnd}>
                         {shortName(w.title)}
@@ -231,7 +340,6 @@ export function App() {
                   </select>
                 </label>
               )}
-              {!audioSupported && <span className="hint">Componente de áudio ausente — reinstale o app.</span>}
             </div>
           </div>
 

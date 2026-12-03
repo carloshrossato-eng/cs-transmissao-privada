@@ -117,6 +117,8 @@ async function logAppStart() {
       ocultarIp: s.forceRelay,
       soJogo: s.gameOnly,
       microfone: s.sendMic,
+      audioJogo: s.sendGameAudio,
+      audioDiscord: s.sendDiscordAudio,
     },
   });
 }
@@ -800,8 +802,7 @@ function setupTray() {
  * - serviços de rede, áudio e captura do Chromium (os pacotes UDP saem pelo de rede).
  *
  * O resto (túnel, que só leva a sinalização, e serviços ociosos): abaixo do normal.
- * Os helpers de áudio herdam "normal" do principal (no Windows, filho de processo "abaixo do
- * normal" nasce "abaixo do normal" também, e o áudio podia falhar com o jogo pesado).
+ * Os helpers de áudio são colocados acima do normal ao iniciar (ver AudioCapture.start).
  */
 const CRITICAL_SERVICE_RE = /network|audio|video_capture/i;
 let priorityLogged = '';
@@ -906,6 +907,11 @@ function registerIpc() {
     relay?.setTracks(list);
   });
   handle('audio:windows', () => audioProbe.listWindows([process.pid]));
+  handle('audio:find-app', async (_e, which: unknown) => {
+    if (which !== 'game' && which !== 'discord') return null;
+    const pid = await audioProbe.findApp(which);
+    return pid ? `pid:${pid}` : null;
+  });
   handle('audio:start', async (e, slot: unknown, hwnd: unknown): Promise<Result<null>> => {
     if (!relay) return { ok: false, error: 'Inicie a sessão antes de ligar o áudio.' };
     if (typeof slot !== 'string' || !AUDIO_SLOT_RE.test(slot)) return { ok: false, error: 'Faixa inválida.' };

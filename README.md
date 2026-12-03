@@ -3,14 +3,14 @@
 Transmite a janela do Counter-Strike 2 para **um** amigo, que assiste pelo navegador com um link privado. O vídeo vai direto do seu PC para o dele (P2P, WebRTC). Não há servidor hospedado: o app roda a sinalização em `127.0.0.1` e cria um link público temporário com um **Cloudflare Quick Tunnel**.
 
 - Vídeo H.264 por **hardware** (NVENC/AMF/Quick Sync via Media Foundation); 1080p30 por padrão.
-- Áudio **só do jogo** (Windows Process Loopback), desligado ao abrir. O Discord, o microfone e outros apps ficam de fora.
+- Áudio por chaves: **Áudio do jogo**, **Áudio do Discord** e **Meu microfone** (Sim/Não). Cada um é capturado só do próprio programa (Windows Process Loopback): o que estiver em "Não" não vai, nem os outros apps.
 - Não injeta nada no jogo, não lê a memória dele e não grava nada.
 
 ## Usar
 
 1. Instale `release/CS Transmissão Privada Setup 0.1.0.exe`, ou rode a versão portátil `release/CS Transmissão Privada 0.1.0.exe`.
 2. No CS2, use o modo de vídeo **Tela cheia em janela**. Em tela cheia exclusiva a captura pode ficar preta.
-3. No app, escolha a janela do CS2, ajuste a qualidade e, se quiser, ligue “Transmitir áudio do jogo”.
+3. No app, escolha a janela do CS2, ajuste a qualidade e, em **Áudio na transmissão**, deixe em **Sim** o que deve ir junto (jogo, Discord, microfone). Ao lado de cada um aparece se está transmitindo ou esperando o programa abrir.
 4. **Iniciar sessão**. Copie o link e mande para o amigo; ele abre no Chrome, Edge ou Firefox.
 5. **Encerrar** invalida o link na hora. O túnel da Cloudflare já sobe quando o app abre (o link sai na hora) e fecha sozinho após 30 min sem transmitir.
 

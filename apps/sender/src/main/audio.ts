@@ -2,7 +2,13 @@ import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child
 import { existsSync } from 'node:fs';
 import { constants as osConstants, setPriority } from 'node:os';
 import { MessageChannelMain, type WebContents } from 'electron';
-import type { AudioEvent, AudioWindow } from '../shared/api';
+import type { AudioApp, AudioEvent, AudioWindow } from '../shared/api';
+
+/** Executáveis de cada programa com chave própria na tela. */
+const APP_EXES: Record<AudioApp, string[]> = {
+  game: ['cs2.exe'],
+  discord: ['discord.exe', 'discordptb.exe', 'discordcanary.exe'],
+};
 
 /** Bytes por frame de áudio: estéreo, s16le. */
 const FRAME_BYTES = 4;
@@ -83,17 +89,48 @@ export class AudioCapture {
     });
   }
 
-  /** Inicia a captura do processo dono da janela `hwnd`. Resolve quando o helper confirma o início. */
+  /**
+   * Processo principal de um programa conhecido (o "pai" de todos com o mesmo exe), mesmo sem
+   * janela visível: o Discord costuma ficar minimizado na bandeja. A captura inclui os filhos
+   * dele (é num deles que o Discord toca a call). Snapshot do sistema: não abre handle em nada.
+   */
+  findApp(app: AudioApp): Promise<number | null> {
+    const exes = APP_EXES[app];
+    return new Promise((resolve) => {
+      if (!this.available) return resolve(null);
+      execFile(this.helperPath, ['--list-processes'], { windowsHide: true, timeout: 5000 }, (err, out) => {
+        if (err) return resolve(null);
+        try {
+          const list = JSON.parse(out) as Array<{ pid: number; ppid: number; exe: string }>;
+          const mine = list.filter((p) => exes.includes(p.exe.toLowerCase()));
+          const pids = new Set(mine.map((p) => p.pid));
+          // raiz: o processo do programa cujo pai não é do mesmo programa
+          const root = mine.find((p) => !pids.has(p.ppid)) ?? mine[0];
+          resolve(root?.pid ?? null);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+  }
+
+  /**
+   * Inicia a captura do processo dono da janela `hwnd`, ou do processo `pid:<n>` (programa achado
+   * por findApp). Resolve quando o helper confirma o início.
+   */
   start(slot: string, hwnd: string, wc: WebContents, onEvent: (e: AudioEvent) => void): Promise<void> {
     this.stop();
     if (!this.available) return Promise.reject(new Error('Helper de áudio não encontrado.'));
-    if (!/^\d+$/.test(hwnd)) return Promise.reject(new Error('Janela inválida.'));
+    const byPid = /^pid:(\d{1,10})$/.exec(hwnd);
+    if (!byPid && !/^\d+$/.test(hwnd)) return Promise.reject(new Error('Janela inválida.'));
+    if (byPid && Number(byPid[1]) === process.pid) return Promise.reject(new Error('Processo inválido.'));
 
-    const child = spawn(this.helperPath, ['--hwnd', hwnd], { windowsHide: true, stdio: 'pipe' });
+    const child = spawn(this.helperPath, byPid ? ['--pid', byPid[1]!] : ['--hwnd', hwnd], { windowsHide: true, stdio: 'pipe' });
     this.child = child;
     try {
-      // o jogo tem prioridade sobre a captura de áudio
-      if (child.pid) setPriority(child.pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
+      // acima do normal: com o jogo pesado, "abaixo do normal" deixava o som picotar.
+      // A captura usa uma fração mínima de CPU (só copia o áudio já mixado do programa).
+      if (child.pid) setPriority(child.pid, osConstants.priority.PRIORITY_ABOVE_NORMAL);
     } catch {
       /* ignora */
     }

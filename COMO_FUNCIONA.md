@@ -62,7 +62,7 @@ Existem dois caminhos.
 2. *Iniciar sessão*: o app sobe a sinalização local, cria uma sala com código aleatório de 128 bits e usa o túnel que já estava pronto: o link aparece na hora com o botão **Copiar** (~10–20 s se o túnel ainda estiver subindo).
 3. O amigo abre o link. A página dele conversa com o seu app pelo túnel e combina a conexão direta (oferta/resposta WebRTC e candidatos de rede).
 4. A conexão direta se forma e o vídeo começa, normalmente em 3–4 s.
-5. Se você ligar *Transmitir áudio do jogo*, um componente nativo (`audio-helper.exe`) usa um recurso do Windows que grava o som de **um processo só** (o `cs2.exe`) e manda esse som junto com o vídeo.
+5. Em **Áudio na transmissão**, cada chave em **Sim** (jogo, Discord, microfone) vira uma faixa de som separada. Um componente nativo (`audio-helper.exe`) usa um recurso do Windows que grava o som de **um programa só** (o `cs2.exe`, ou o Discord com a call) e manda junto com o vídeo. O resto do PC não vai. Com a chave ligada e o programa fechado, ele entra sozinho quando abrir. Quem assiste escolhe quais faixas ouvir.
 6. *Pausar* para de capturar e o amigo vê "Pausado". *Encerrar* para a transmissão e invalida o link.
 
 ## Peças do sistema

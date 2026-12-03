@@ -3,6 +3,7 @@
 //!
 //! Uso:
 //!   audio-helper --list-windows        → JSON [{hwnd,pid,exe,title}] no stdout
+//!   audio-helper --list-processes      → JSON [{pid,ppid,exe}] no stdout (todos, por snapshot)
 //!   audio-helper --hwnd <HWND decimal> → PCM s16le 48 kHz estéreo no stdout
 //!   audio-helper --pid <PID>           → idem
 //!
@@ -150,6 +151,28 @@ fn process_exists(pid: u32) -> bool {
 }
 
 /// Nome do executável de cada processo (snapshot do sistema, sem abrir handle).
+/// Todos os processos (pid, pid do pai, exe) por snapshot, sem abrir handle em nenhum.
+fn process_table() -> Vec<(u32, u32, String)> {
+    let mut list = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return list;
+        };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                list.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(&entry.szExeFile[..len])));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    list
+}
+
 fn process_names() -> std::collections::HashMap<u32, String> {
     let mut map = std::collections::HashMap::new();
     unsafe {
@@ -378,6 +401,16 @@ fn main() {
                 let exe = names.get(p).map(String::as_str).unwrap_or("");
                 format!("{{\"hwnd\":\"{h}\",\"pid\":{p},\"exe\":{},\"title\":{}}}", json_str(exe), json_str(t))
             })
+            .collect();
+        println!("[{}]", items.join(","));
+        return;
+    }
+
+    // Programas sem janela visível (ex.: Discord minimizado na bandeja) são achados pelo processo.
+    if args.iter().any(|a| a == "--list-processes") {
+        let items: Vec<String> = process_table()
+            .iter()
+            .map(|(p, pp, exe)| format!("{{\"pid\":{p},\"ppid\":{pp},\"exe\":{}}}", json_str(exe)))
             .collect();
         println!("[{}]", items.join(","));
         return;

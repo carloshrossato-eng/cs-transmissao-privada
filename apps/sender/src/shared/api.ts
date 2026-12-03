@@ -11,6 +11,9 @@ export interface SourceInfo {
   isGame: boolean;
 }
 
+/** Programas com chave própria na parte de áudio. */
+export type AudioApp = 'game' | 'discord';
+
 export interface AudioWindow {
   hwnd: string;
   pid: number;
@@ -34,6 +37,10 @@ export interface Settings {
   gameOnly: boolean;
   /** Transmite o microfone (sua voz). */
   sendMic: boolean;
+  /** Chave "Áudio do jogo" (CS2). */
+  sendGameAudio: boolean;
+  /** Chave "Áudio do Discord" (a call). */
+  sendDiscordAudio: boolean;
 }
 
 /** Segredos: undefined = manter, '' = apagar. Nunca são devolvidos ao renderer. */
@@ -131,6 +138,8 @@ export interface SenderApi {
   onLinks(cb: (s: RelayLinks) => void): () => void;
   onTunnel(cb: (ev: TunnelEvent) => void): () => void;
   listAudioWindows(): Promise<AudioWindow[]>;
+  /** Processo do jogo/Discord aberto agora (id para startAudio, "pid:<n>"), ou null se fechado. */
+  findAudioApp(app: AudioApp): Promise<string | null>;
   startAudio(slot: string, hwnd: string): Promise<Result<null>>;
   stopAudio(slot?: string): Promise<void>;
   onAudioEvent(cb: (ev: AudioEvent) => void): () => void;

@@ -592,3 +592,106 @@ textarea.input {
     grid-template-columns: minmax(0, 1fr) 380px;
   }
 }
+
+/* Áudio: uma linha por fonte, chave Sim/Não e o estado agora */
+.audio-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.audio-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  transition: border-color var(--transition), background var(--transition);
+}
+.audio-row.is-on {
+  border-color: rgba(79, 140, 255, 0.45);
+  background: rgba(79, 140, 255, 0.07);
+}
+.audio-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  color: var(--text-muted);
+}
+.audio-row.is-on .audio-icon {
+  color: var(--accent);
+}
+.audio-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.audio-title {
+  font-weight: var(--fw-medium);
+  font-size: var(--fs-md);
+}
+.audio-status {
+  display: inline-flex;
+  align-items: flex-start;
+  line-height: 1.35;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.audio-dot {
+  flex: none;
+  margin-top: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-faint);
+}
+.audio-status.tone-off {
+  color: var(--text-faint);
+}
+.audio-status.tone-warn {
+  color: var(--warn);
+}
+.audio-status.tone-warn .audio-dot {
+  background: var(--warn);
+}
+.audio-status.tone-ready .audio-dot {
+  background: var(--accent);
+}
+.audio-status.tone-live {
+  color: var(--ok);
+}
+.audio-status.tone-live .audio-dot {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+.audio-note {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+.switch-yesno {
+  flex: none;
+  gap: var(--sp-2);
+}
+.switch-yesno .yesno {
+  min-width: 26px;
+  text-align: right;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+.switch-yesno input:checked ~ .yesno,
+.audio-row.is-on .yesno {
+  color: var(--text);
+}
+.label-sub {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}

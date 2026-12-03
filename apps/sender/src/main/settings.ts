@@ -25,6 +25,8 @@ export const DEFAULT_SETTINGS: Settings = {
   forceRelay: false,
   gameOnly: true,
   sendMic: false,
+  sendGameAudio: false,
+  sendDiscordAudio: false,
   presetId: DEFAULT_PRESET,
   maxBitrateKbps: VIDEO_PRESETS[DEFAULT_PRESET].bitrateKbps,
 };
@@ -68,6 +70,8 @@ function sanitize(s: Settings): Settings {
     forceRelay: s.forceRelay === true,
     gameOnly: s.gameOnly !== false,
     sendMic: s.sendMic === true,
+    sendGameAudio: s.sendGameAudio === true,
+    sendDiscordAudio: s.sendDiscordAudio === true,
     presetId,
     // A taxa segue sempre o preset (não há controle de taxa na tela): um valor salvo por uma
     // versão antiga (ex.: 6000 em 1080p30) deixava a imagem pior sem o usuário saber.

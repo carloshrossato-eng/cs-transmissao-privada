@@ -28,6 +28,7 @@ const api: SenderApi = {
   onLinks: (cb) => on('relay:links', cb),
   onTunnel: (cb) => on('tunnel:event', cb),
   listAudioWindows: () => ipcRenderer.invoke('audio:windows'),
+  findAudioApp: (app) => ipcRenderer.invoke('audio:find-app', app),
   startAudio: (slot, hwnd) => ipcRenderer.invoke('audio:start', slot, hwnd),
   stopAudio: (slot) => ipcRenderer.invoke('audio:stop', slot),
   onAudioEvent: (cb) => on('audio:event', cb),

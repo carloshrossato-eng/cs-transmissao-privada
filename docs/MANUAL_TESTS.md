@@ -10,6 +10,7 @@ Situação em 2026-12-01: ✅ passou · ⏳ pendente · ⚠️ observação
 | M4 | Derrubar a rede do espectador por 5 s / 40 s | Reconecta / mostra erro com “Tentar novamente” | ⏳ |
 | M5 | Encerrar → reabrir o link | “Encerrada” → “Link inválido ou expirado” | ✅ e2e + smoke (túnel real) |
 | M6 | Ligar/desligar o áudio do jogo | Som em sincronia; silêncio ao desligar | ✅ smoke: tom de 0,03 na origem chega com pico de 0,0302 no espectador · ⏳ sincronia com o CS2 |
+| M6c | Chaves de áudio: Jogo Sim, Discord Sim em call, microfone Não | Espectador vê as faixas "Counter-Strike 2" e "Discord" e ouve as duas; ao lado de cada chave aparece "Transmitindo" | ⏳ · ✅ captura por processo (CS2 com som, Discord a 48 kHz) em 2026-12-03 |
 | M6b | Discord em chamada + música + áudio do jogo ligado | Só o jogo chega ao espectador | ✅ isolamento por processo (`scripts/test-audio-helper.mjs`) |
 | M7 | Rede sem P2P + TURN configurado | Conecta como “Retransmitida (TURN)” | ⏳ |
 | M8 | Fechar o CS2 durante a transmissão | App avisa e pausa | ⏳ |
