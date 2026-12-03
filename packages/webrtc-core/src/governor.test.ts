@@ -26,12 +26,12 @@ describe('BitrateGovernor', () => {
   });
 
   it('perda alta repetida: reduz a partir do que realmente sai, com intervalo entre reduções', () => {
-    const g = make(10000);
-    expect(g.update(0, [lossy(12)], 8000)).toBeNull();
-    expect(g.update(1000, [lossy(12)], 8000)).toMatchObject({ capKbps: 6000, reason: 'perda' });
+    const g = make(16000);
+    expect(g.update(0, [lossy(12)], 12000)).toBeNull();
+    expect(g.update(1000, [lossy(12)], 12000)).toMatchObject({ capKbps: 9000, reason: 'perda' });
     // logo em seguida não reduz de novo (espera o efeito)
-    expect(g.update(2000, [lossy(12)], 6000)).toBeNull();
-    expect(g.update(3000, [lossy(12)], 6000)?.capKbps).toBe(4500);
+    expect(g.update(2000, [lossy(12)], 9000)).toBeNull();
+    expect(g.update(3000, [lossy(12)], 9000)?.capKbps).toBe(8000); // 6750, mas o piso é a metade
   });
 
   it('fila crescendo (modem cheio) também reduz, mesmo sem perda', () => {
@@ -41,10 +41,59 @@ describe('BitrateGovernor', () => {
     expect(g.update(6000, [ok('a', 260)], 10000)).toMatchObject({ capKbps: 7500, reason: 'fila' });
   });
 
-  it('nunca desce do piso (30% da taxa, no mínimo 1500)', () => {
+  it('nunca desce do piso (metade da taxa, no mínimo 1500)', () => {
     const g = make(5000);
-    for (let t = 0; t < 60_000; t += 1000) g.update(t, [lossy(30)], 10000);
-    expect(g.capKbps).toBe(1500);
+    for (let t = 0; t < 10_000; t += 1000) g.update(t, [lossy(30)], 10000);
+    expect(g.capKbps).toBe(2500);
+    const tiny = make(2000);
+    for (let t = 0; t < 10_000; t += 1000) tiny.update(t, [lossy(30)], 10000);
+    expect(tiny.capKbps).toBe(1500);
+  });
+
+  it('perda que não melhora nem no piso (Wi-Fi ruim de um espectador): volta à taxa e ignora por um tempo', () => {
+    // visto em partida: 20–25% de reenvio no celular, igual em 10 e em 3 Mbps
+    const g = make(10000);
+    const wifi = { id: 'a', lossPct: 0, retxPct: 25, rttMs: 40 };
+    const decisions = [];
+    for (let t = 0; t < 30_000; t += 1000) {
+      const d = g.update(t, [wifi], g.capKbps);
+      if (d) decisions.push(d);
+    }
+    expect(decisions.map((d) => d.reason)).toEqual(['perda', 'perda', 'perda', 'sem-efeito']);
+    expect(decisions.at(-2)!.capKbps).toBe(5000);
+    expect(g.capKbps).toBe(10000);
+    // por 2 min a perda desse tipo não derruba a taxa
+    for (let t = 30_000; t < 120_000; t += 1000) expect(g.update(t, [wifi], 10000)).toBeNull();
+    expect(g.capKbps).toBe(10000);
+    // a fila continua valendo nesse meio tempo (modem cheio de verdade)
+    for (let t = 120_000; t < 125_000; t += 1000) g.update(t, [{ ...wifi, rttMs: 40 }], 10000);
+    g.update(125_000, [{ ...wifi, rttMs: 300 }], 10000);
+    expect(g.update(126_000, [{ ...wifi, rttMs: 310 }], 10000)).toMatchObject({ reason: 'fila' });
+  });
+
+  it('perda que some ao baixar (falta de banda de verdade): fica baixo e só sobe com a rede limpa', () => {
+    const g = make(10000);
+    // a rede aguenta ~6 Mbps: acima disso perde 12%
+    const link = () => ({ id: 'a', lossPct: g.capKbps > 6000 ? 12 : 0, retxPct: g.capKbps > 6000 ? 15 : 0, rttMs: 40 });
+    const reasons: string[] = [];
+    for (let t = 0; t < 30_000; t += 1000) {
+      const d = g.update(t, [link()], g.capKbps);
+      if (d) reasons.push(d.reason);
+    }
+    expect(reasons).not.toContain('sem-efeito');
+    expect(reasons[0]).toBe('perda');
+    expect(reasons).toContain('recuperando'); // limpa no piso: começa a subir
+  });
+
+  it('se ignorar não resolveu da primeira vez, ignora por mais tempo na seguinte', () => {
+    const g = make(10000);
+    const wifi = { id: 'a', lossPct: 0, retxPct: 25, rttMs: 40 };
+    const when: number[] = [];
+    for (let t = 0; t < 400_000; t += 1000) if (g.update(t, [wifi], g.capKbps)?.reason === 'sem-efeito') when.push(t);
+    expect(when.length).toBe(2);
+    // 1ª: ignora 2 min; 2ª: 4 min (a terceira ficaria depois dos 400 s)
+    expect(when[1]! - when[0]!).toBeGreaterThan(120_000);
+    expect(when[1]! - when[0]!).toBeLessThan(160_000);
   });
 
   it('volta aos poucos quando a rede limpa', () => {

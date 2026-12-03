@@ -36,7 +36,8 @@ export interface LinkSample {
 
 export interface GovernorDecision {
   capKbps: number;
-  reason: 'perda' | 'fila' | 'recuperando';
+  /** 'sem-efeito': baixar até o piso não melhorou nada, voltou à taxa de antes. */
+  reason: 'perda' | 'fila' | 'recuperando' | 'sem-efeito';
   lossPct: number;
   retxPct: number;
   queueMs: number;
@@ -69,6 +70,21 @@ const RTT_WINDOW_MS = 60_000;
  * com quase nenhum pedido de reenvio).
  */
 export const WARMUP_MS = 5000;
+/**
+ * "Baixar ajudou?" Ao chegar no piso, espera o efeito (SETTLE_MS) e mede por EVAL_MS. Se o
+ * sinal que fez baixar continua quase igual (≥ 60% do que era), não é falta de banda (é o
+ * Wi-Fi de quem assiste perdendo pacote, celular economizando energia…): volta à taxa de antes
+ * e ignora esse sinal por IGNORE_MS, que dobra a cada vez seguida (até 16 min). Visto em
+ * partida: um espectador com 20–25% de reenvio continuou igual em 3 Mbps, e o outro, com rede
+ * boa, viu a imagem a 4 Mbps em vez de 10 à toa.
+ */
+const SETTLE_MS = 3000;
+export const EVAL_MS = 8000;
+const NO_HELP_RATIO = 0.6;
+export const IGNORE_MS = 120_000;
+const IGNORE_MAX_MS = 16 * 60_000;
+
+type Signal = 'perda' | 'fila';
 
 export class BitrateGovernor {
   private ceiling: number;
@@ -80,12 +96,16 @@ export class BitrateGovernor {
   private rtts = new Map<string, Array<{ t: number; v: number }>>();
   private seen = new Map<string, { since: number; reports?: number }>();
   private lastFresh = -Infinity;
+  /** Reduções em andamento: de onde partiu, por qual sinal e quão ruim ele estava. */
+  private episode: { startCap: number; kind: Signal; startScore: number; evalFrom: number | null; sum: number; n: number } | null = null;
+  private ignoreUntil: Record<Signal, number> = { perda: -Infinity, fila: -Infinity };
+  private ignoreMs: Record<Signal, number> = { perda: IGNORE_MS, fila: IGNORE_MS };
 
   constructor(
     ceilingKbps: number,
     private readonly minKbps = 1500,
     /** Nunca abaixo desta fração da taxa escolhida (abaixo disso a imagem fica pior que travar um pouco). */
-    private readonly floorRatio = 0.3,
+    private readonly floorRatio = 0.5,
   ) {
     this.ceiling = ceilingKbps;
     this.cap = ceilingKbps;
@@ -105,6 +125,7 @@ export class BitrateGovernor {
     this.ceiling = kbps;
     this.cap = kbps;
     this.cleanSince = null;
+    this.episode = null;
   }
 
   /** Fila do espectador: RTT agora menos o menor RTT dele no último minuto. */
@@ -151,8 +172,46 @@ export class BitrateGovernor {
     if (now - this.lastFresh > STRIKE_GAP_MS) this.strikes = 0;
     this.lastFresh = now;
 
-    const lossy = loss >= LOSS_CONGESTED_PCT || retx >= RETX_CONGESTED_PCT || backlog;
-    const congested = lossy || queue >= QUEUE_CONGESTED_MS;
+    // quão ruim está cada sinal (1 = no limite de baixar)
+    const score: Record<Signal, number> = {
+      perda: Math.max(loss / LOSS_CONGESTED_PCT, retx / RETX_CONGESTED_PCT),
+      fila: queue / QUEUE_CONGESTED_MS,
+    };
+    const ignored = (k: Signal) => now < this.ignoreUntil[k];
+    const decision = (capKbps: number, reason: GovernorDecision['reason']): GovernorDecision => ({
+      capKbps,
+      reason,
+      lossPct: loss,
+      retxPct: retx,
+      queueMs: Math.round(queue),
+    });
+
+    // no piso: baixar resolveu? se o sinal continua quase igual, desfaz
+    const ep = this.episode;
+    if (ep && ep.evalFrom !== null && now >= ep.evalFrom) {
+      ep.sum += score[ep.kind];
+      ep.n++;
+      if (now - ep.evalFrom >= EVAL_MS) {
+        this.episode = null;
+        const avg = ep.sum / ep.n;
+        if (avg >= 0.5 && avg >= NO_HELP_RATIO * ep.startScore) {
+          this.ignoreUntil[ep.kind] = now + this.ignoreMs[ep.kind];
+          this.ignoreMs[ep.kind] = Math.min(IGNORE_MAX_MS, this.ignoreMs[ep.kind] * 2);
+          this.strikes = 0;
+          this.cleanSince = null;
+          if (ep.startCap > this.cap) {
+            this.cap = ep.startCap;
+            return decision(this.cap, 'sem-efeito');
+          }
+        } else {
+          this.ignoreMs[ep.kind] = IGNORE_MS; // ajudou: era banda mesmo
+        }
+      }
+    }
+
+    const lossy = (!ignored('perda') && score.perda >= 1) || backlog;
+    const queued = !ignored('fila') && score.fila >= 1;
+    const congested = lossy || queued;
     // uma leitura ruim isolada (Wi-Fi, um relatório atrasado) não basta: precisa repetir
     this.strikes = congested ? this.strikes + 1 : 0;
     if (congested) {
@@ -162,20 +221,25 @@ export class BitrateGovernor {
       const next = Math.max(this.floor, Math.round(from * DOWN_FACTOR));
       this.lastDown = now;
       if (next >= this.cap) return null;
+      const kind: Signal = lossy ? 'perda' : 'fila';
+      // TV Box com fila cheia (backlog) não entra na conta do "não ajudou": lá baixar sempre ajuda
+      this.episode ??= { startCap: this.cap, kind, startScore: backlog && score.perda < 1 ? 0 : score[kind], evalFrom: null, sum: 0, n: 0 };
       this.cap = next;
-      return { capKbps: next, reason: lossy ? 'perda' : 'fila', lossPct: loss, retxPct: retx, queueMs: Math.round(queue) };
+      if (next <= this.floor && this.episode.evalFrom === null) this.episode.evalFrom = now + SETTLE_MS;
+      return decision(next, kind);
     }
 
-    const clean = loss < LOSS_CLEAN_PCT && retx < RETX_CLEAN_PCT && queue < QUEUE_CLEAN_MS;
-    if (!clean) {
+    const lossClean = ignored('perda') || (loss < LOSS_CLEAN_PCT && retx < RETX_CLEAN_PCT);
+    const queueClean = ignored('fila') || queue < QUEUE_CLEAN_MS;
+    if (!lossClean || !queueClean) {
       this.cleanSince = null; // zona cinzenta: segura onde está
       return null;
     }
     this.cleanSince ??= now;
     if (this.cap >= this.ceiling || now - this.cleanSince < CLEAN_BEFORE_UP_MS || now - this.lastUp < UP_STEP_MS) return null;
     this.lastUp = now;
-    const next = Math.min(this.ceiling, Math.round(this.cap * UP_FACTOR + 100));
-    this.cap = next;
-    return { capKbps: next, reason: 'recuperando', lossPct: loss, retxPct: retx, queueMs: Math.round(queue) };
+    this.episode = null; // subindo: a redução anterior cumpriu o papel
+    this.cap = Math.min(this.ceiling, Math.round(this.cap * UP_FACTOR + 100));
+    return decision(this.cap, 'recuperando');
   }
 }
