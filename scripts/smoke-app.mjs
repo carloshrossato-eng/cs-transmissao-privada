@@ -118,7 +118,8 @@ if (process.env.SMOKE_AUDIO !== '0') {
   });
   log('pico de áudio no espectador:', peak.toFixed(4), peak > 0.005 ? '(OK, há som)' : '(SEM SOM)');
   log('diagnóstico do áudio no app:', await win.evaluate(() => window.__audioDebug?.()));
-  const notices = await win.locator('.notices').innerText().catch(() => '');
+  // avisos: cada um é um .alert no painel da transmissão (allInnerTexts não falha com 0 ou vários)
+  const notices = (await win.locator('.side .alert').allInnerTexts().catch(() => [])).join('\n');
   if (notices.trim()) log('avisos:', notices);
 }
 const metrics = (await win.locator('.side').innerText().catch(() => '')).split('\n').filter((l) => /fps|Mbps|Espectador/.test(l)).join('\n');

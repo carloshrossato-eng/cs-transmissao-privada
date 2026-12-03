@@ -23,7 +23,7 @@ import { ControlMessageSchema, MAX_AUDIO_TRACKS, MAX_VIEWERS, parseMessage, VIDE
 import { createSignalingServer, createTurnCredentials, type SignalingServer } from '@cs/signaling';
 import { cleanupStaleTunnel, startTunnel, TunnelError, type Tunnel, type TunnelConfig } from '@cs/tunnel';
 import type { AudioEvent, EncoderCounters, Result, SessionInfo, SourceInfo } from '../shared/api';
-import { loadSecrets, loadSettings, saveSettings, view } from './settings';
+import { loadSecrets, loadSettings, saveSettings, SECRET_KEYS, view } from './settings';
 import { AudioCapture, FocusWatcher } from './audio';
 import { Relay } from './relay';
 import { Logger } from './logger';
@@ -106,8 +106,26 @@ const audioHelperPath = binDir
 let logger: Logger | null = null;
 function log(event: string, data?: Record<string, unknown>) {
   logger ??= new Logger(app.getPath('userData'), !app.isPackaged);
+  // texto de erro (daqui, do repetidor ou da sinalização) pode trazer o link do túnel ou o código da sala
+  if (typeof data?.message === 'string') data = { ...data, message: scrub(data.message) };
+  // últimas linhas do cloudflared quando o túnel falha: podem trazer o link
+  if (Array.isArray(data?.last)) data = { ...data, last: data.last.map((l) => scrub(String(l))) };
   logger.write(event, data);
 }
+
+/**
+ * Texto de erro sem nada que dê acesso à transmissão: links viram <link> e códigos longos
+ * (sala, token do túnel, senha do TURN) viram <código>. Palavras sem número nem "-"/"_"
+ * (ex.: setRemoteDescription) ficam, para o erro continuar legível.
+ */
+function scrub(text: string): string {
+  return text
+    .replace(/\b(?:https?|wss?):\/\/[^\s'"<>]+/gi, '<link>')
+    .replace(/[A-Za-z0-9_-]{20,}/g, (w) => (/[\d_-]/.test(w) ? '<código>' : w))
+    .slice(0, 200);
+}
+/** Mensagem de um erro qualquer (Error, texto ou outro valor). */
+const errText = (e: unknown) => String((e as Error)?.message ?? e);
 
 /** Cabeçalho do arquivo de log: o PC e as configurações (sem segredos), para comparar máquinas. */
 async function logAppStart() {
@@ -149,6 +167,7 @@ async function logAppStart() {
     },
   });
 }
+
 /* ---------------- Medição de desempenho (linha "perf" a cada 10 s durante a transmissão) ---------------- */
 
 const PERF_MS = 10_000;
@@ -362,8 +381,8 @@ function stopPerf() {
   });
 }
 
-process.on('uncaughtException', (e) => log('uncaught', { message: e.message }));
-process.on('unhandledRejection', (e) => log('unhandled-rejection', { message: String((e as Error)?.message ?? e) }));
+process.on('uncaughtException', (e) => log('uncaught', { message: errText(e) }));
+process.on('unhandledRejection', (e) => log('unhandled-rejection', { message: errText(e) }));
 
 /* ---------------- Estado ---------------- */
 
@@ -391,7 +410,7 @@ let relay: Relay | null = null;
 const pidFile = () => path.join(app.getPath('userData'), 'cloudflared.pid');
 const ROOM_TTL_S = 6 * 60 * 60;
 
-/* ---------------- Sessão ---------------- */
+/* ---------------- Túnel e ICE ---------------- */
 
 function tunnelConfig(): TunnelConfig {
   const s = loadSettings();
@@ -562,14 +581,17 @@ async function onTunnelDown(inf: Infra, t: Tunnel, reason: string) {
   if (infra !== inf || inf.tunnel !== t) return;
   log('tunnel-down', { reason });
   inf.tunnel = null;
-  if (!currentRoomId) return; // sem transmissão: sobe de novo só no próximo início
+  const room = currentRoomId;
+  if (!room) return; // sem transmissão: sobe de novo só no próximo início
   const gen = infraGen;
+  // a sessão pode ter acabado enquanto o túnel reabria: aí não há o que avisar
+  const sameSession = () => infra === inf && currentRoomId === room;
   try {
     inf.tunnel = await openTunnel(tunnelConfig(), inf, gen);
-    win?.webContents.send('tunnel:event', { type: 'changed', viewerUrl: `${inf.tunnel.publicUrl}${currentPath}` });
+    if (sameSession()) win?.webContents.send('tunnel:event', { type: 'changed', viewerUrl: `${inf.tunnel.publicUrl}${currentPath}` });
   } catch (e) {
     if (e instanceof Cancelled) return;
-    win?.webContents.send('tunnel:event', { type: 'failed', message: (e as Error).message });
+    if (sameSession()) win?.webContents.send('tunnel:event', { type: 'failed', message: (e as Error).message });
   }
 }
 
@@ -610,7 +632,7 @@ function warmUp() {
   if (cfg.provider !== 'cloudflare-quick' && cfg.provider !== 'cloudflare-named') return; // LAN/local já são instantâneos
   const t0 = Date.now();
   ensureInfra()
-    .then((inf) => {
+    .then(() => {
       warmFails = 0;
       log('infra-warm', { ms: Date.now() - t0 });
       scheduleIdle();
@@ -663,8 +685,8 @@ async function startSession(): Promise<Result<SessionInfo>> {
     });
     relay = r;
     startPerf(r);
-    unsubHost =sig.onHostMessage((m) => {
-      if (m.type === 'peer-joined') void r.addViewer(m.viewerId).catch((e) => log('viewer-add-error', { message: String(e?.message ?? e) }));
+    unsubHost = sig.onHostMessage((m) => {
+      if (m.type === 'peer-joined') void r.addViewer(m.viewerId).catch((e) => log('viewer-add-error', { message: errText(e) }));
       else if (m.type === 'peer-left') r.removeViewer(m.viewerId);
       else if (m.type === 'answer') void r.onAnswer(m.viewerId, m.sdp);
       else if (m.type === 'ice') void r.onIce(m.viewerId, m.candidate);
@@ -673,9 +695,7 @@ async function startSession(): Promise<Result<SessionInfo>> {
         if (relay === r) void endSession();
       }
     });
-    const { roomId, path: roomPath } = sig.createRoom(() => currentIce, {
-      maxViewers: MAX_VIEWERS,
-    });
+    const { roomId, path: roomPath } = sig.createRoom(() => currentIce, { maxViewers: MAX_VIEWERS });
     currentPath = roomPath;
     currentRoomId = roomId;
     currentIce = buildIceServers(roomId);
@@ -687,8 +707,6 @@ async function startSession(): Promise<Result<SessionInfo>> {
       value: {
         viewerUrl: `${tunnel.publicUrl}${roomPath}`,
         maxViewers: MAX_VIEWERS,
-        iceServers: currentIce,
-        relayOnly: loadSettings().forceRelay && currentIce.some((s) => [s.urls].flat().some((u) => /^turns?:/i.test(u))),
         tunnelProvider: tunnel.provider,
         verified: tunnel.verified,
       },
@@ -721,9 +739,10 @@ async function endSession() {
   const r = relay;
   relay = null;
   stopPerf();
-  await r?.close().catch(() => {});
+  // primeiro para de receber a sinalização: nada chega ao repetidor enquanto ele fecha
   unsubHost?.();
   unsubHost = null;
+  await r?.close().catch(() => {});
   const had = !!currentRoomId;
   if (had) infra?.sig.closeRoom('ended');
   currentRoomId = null;
@@ -733,7 +752,6 @@ async function endSession() {
   scheduleIdle();
   if (had && !infra?.tunnel && !infraPromise) warmUp(); // túnel caiu durante a sessão: deixa outro pronto
 }
-
 
 /* ---------------- Fontes de captura ---------------- */
 
@@ -822,8 +840,6 @@ function setupTray() {
   }
 }
 
-/* ---------------- IPC ---------------- */
-
 /* ---------------- Prioridades (o jogo vem primeiro, a transmissão não engasga) ---------------- */
 
 /**
@@ -890,9 +906,11 @@ function keepFineTimer(pids: number[]) {
       /* helper antigo ou erro: fica sem */
     }
     const ok = res.filter((r) => r.ok === true).length;
-    log('relogio-fino', { processos: todo.length, ok, ...(err ? { erro: String(err.message).slice(0, 120) } : {}) });
+    log('relogio-fino', { processos: todo.length, ok, ...(err ? { erro: scrub(errText(err)).slice(0, 120) } : {}) });
   });
 }
+
+/* ---------------- IPC ---------------- */
 
 /** Só aceita IPC vindo da nossa página (app://bundle), no frame principal da nossa janela. */
 function trusted(e: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
@@ -922,7 +940,6 @@ function sanitizeLogData(raw: unknown): Record<string, unknown> | undefined {
   }
   return out;
 }
-const SECRET_KEYS =['namedToken', 'turnCredential', 'turnSecret'] as const;
 
 function registerIpc() {
   handle('app:info', () => ({ version: app.getVersion(), audioSupported: audioProbe.available }));
@@ -936,8 +953,10 @@ function registerIpc() {
   handle('relay:connect', async (_e, sdp: unknown, targetKbps: unknown, maxKbps: unknown) => {
     if (!relay) throw new Error('sem sessão');
     if (typeof sdp !== 'string' || sdp.length > 64 * 1024) throw new Error('oferta inválida');
+    // valor inválido: usa a taxa do preset escolhido
+    const preset = VIDEO_PRESETS[loadSettings().presetId];
     const clamp = (v: unknown, d: number) => Math.min(30000, Math.max(500, Math.round(Number(v) || d)));
-    return relay.connectUpstream(sdp, clamp(targetKbps, 6000), clamp(maxKbps, 8000));
+    return relay.connectUpstream(sdp, clamp(targetKbps, preset.bitrateKbps), clamp(maxKbps, preset.maxBitrateKbps));
   });
   // Botão "Logs": abre a pasta com o arquivo desta abertura do app já selecionado
   handle('logs:open', () => {
@@ -988,7 +1007,11 @@ function registerIpc() {
       return { ok: false, error: (err as Error).message };
     }
   });
-  handle('audio:stop', (_e, slot: unknown) => stopAudio(typeof slot === 'string' && AUDIO_SLOT_RE.test(slot) ? slot : undefined));
+  // sem faixa: para todas; faixa inválida: não para nada
+  handle('audio:stop', (_e, slot: unknown) => {
+    if (slot == null) stopAudio();
+    else if (typeof slot === 'string' && AUDIO_SLOT_RE.test(slot)) stopAudio(slot);
+  });
   handle('settings:get', () => view());
   handle('settings:save', (_e, s: unknown, secrets: unknown) => {
     const patch = s && typeof s === 'object' ? (s as Record<string, unknown>) : {};
@@ -1070,7 +1093,8 @@ app.on('second-instance', () => {
 });
 
 app.on('before-quit', (e) => {
-  if (quitting) return;
+  // `leaving`: outra cópia já aberta ou reabrindo; este processo nem chegou a iniciar nada
+  if (quitting || leaving) return;
   e.preventDefault();
   quitting = true;
   void endSession()

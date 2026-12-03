@@ -3,6 +3,7 @@ import {
   MP4_TIMESCALE,
   NAL_PPS,
   NAL_SPS,
+  concat,
   fromAvcc,
   isParamSet,
   mp4Fragment,
@@ -53,6 +54,8 @@ export class MsePlayer {
   /** Tempos (s) dos quadros-chave no buffer: dá para limpar o que vem antes deles. */
   private keyTimes: number[] = [];
   private jumpPending = false;
+  /** Para onde pular quando o quadro-chave pedido já estiver no buffer. */
+  private jumpTo = -1;
   private lastKeyAsk = 0;
   private timer: number;
   private dead = false;
@@ -94,6 +97,7 @@ export class MsePlayer {
     this.sps = null;
     this.codec = '';
     this.jumpPending = false;
+    this.jumpTo = -1;
     if (this.url) {
       this.video.removeAttribute('src');
       try {
@@ -160,9 +164,6 @@ export class MsePlayer {
     }
   }
 
-  /** Para onde pular quando o quadro-chave pedido já estiver no buffer. */
-  private jumpTo = -1;
-
   private open() {
     const ms = new MediaSource();
     this.ms = ms;
@@ -194,7 +195,7 @@ export class MsePlayer {
         return;
       }
       if (!this.queue.length) return;
-      const data = this.queue.length === 1 ? this.queue[0]! : concatAll(this.queue);
+      const data = concat(this.queue);
       this.queue = [];
       sb.appendBuffer(data as Uint8Array<ArrayBuffer>);
     } catch (e) {
@@ -247,16 +248,4 @@ function sameBytes(a: Uint8Array, b: Uint8Array) {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
-}
-
-function concatAll(parts: Uint8Array[]): Uint8Array {
-  let n = 0;
-  for (const p of parts) n += p.length;
-  const out = new Uint8Array(n);
-  let o = 0;
-  for (const p of parts) {
-    out.set(p, o);
-    o += p.length;
-  }
-  return out;
 }

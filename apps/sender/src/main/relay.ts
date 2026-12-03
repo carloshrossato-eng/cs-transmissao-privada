@@ -15,6 +15,7 @@ import {
 } from 'werift';
 import { H264Depacketizer, encodeFrameChunks, normalizeH264AnswerLevels, toAvcc } from '@cs/webrtc-core';
 import { MAX_AUDIO_TRACKS, type AudioTrackInfo, type ControlMessage, type HostToServer, type IceServer } from '@cs/protocol';
+import type { RelayLinks, RelayViewer } from '../shared/api';
 import { parsePlayback, playbackDelta, type PlaybackSnap } from './playback';
 
 /**
@@ -57,12 +58,6 @@ const headerExtensions = () => ({
   audio: [useSdesMid()],
 });
 
-export interface ViewerStatus {
-  id: string;
-  label: string;
-  state: 'connecting' | 'live' | 'unstable' | 'reconnecting';
-}
-
 /**
  * Espectador cujo navegador não decodifica H.264 no WebRTC (TV Box com WebView antiga):
  * ele abre o DataChannel "video" e recebe os mesmos quadros já codificados por ali,
@@ -90,7 +85,7 @@ interface Viewer {
   video: RTCRtpTransceiver;
   audio: RTCRtpTransceiver[];
   dc: RTCDataChannel;
-  state: ViewerStatus['state'];
+  state: RelayViewer['state'];
   retries: number;
   /** Contadores do relatório anterior (para calcular a diferença). */
   perfPrev?: { bytes: number; nacks: number; plis: number; rtx: number; sent: number; lost: number };
@@ -102,7 +97,6 @@ interface Viewer {
   playback?: PlaybackSnap;
   playbackPrev?: PlaybackSnap;
 }
-
 
 const KEYFRAME_MIN_INTERVAL_MS = 1000;
 /**
@@ -133,6 +127,8 @@ const newPerf = () => ({
   sent: 0,
 });
 const round1 = (n: number) => Math.round(n * 10) / 10;
+/** Mensagem curta de um erro para o log (o log do app ainda tira links e códigos: ver scrub em main.ts). */
+const errMessage = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 160);
 
 /** O pacote RTP começa um quadro IDR (quadro-chave)? */
 function startsKeyFrame(p: Buffer): boolean {
@@ -156,7 +152,7 @@ export interface RelayOptions {
   relayOnly: () => boolean;
   /** Envia sinalização ao espectador (via servidor de sinalização). */
   signal: (msg: HostToServer) => void;
-  onViewers: (list: ViewerStatus[]) => void;
+  onViewers: (list: RelayViewer[]) => void;
   log: (event: string, data?: Record<string, unknown>) => void;
   /** Só para testes: simula perda de pacotes na saída para os espectadores (%). */
   testViewerLossPct?: number;
@@ -177,6 +173,8 @@ export class Relay {
   private perf = newPerf();
   private perfAt = Date.now();
   private keyTs = -1;
+  /** close() já rodou: nenhum espectador novo entra. */
+  private closed = false;
 
   constructor(private opts: RelayOptions) {}
 
@@ -252,7 +250,13 @@ export class Relay {
 
   /* ---------------- saída: repetidor → cada espectador ---------------- */
 
+  /**
+   * Abre (ou reabre) a conexão com um espectador. O espectador entra no mapa antes de qualquer
+   * await: se ele entrar de novo ou o repetidor fechar no meio, quem veio depois fecha esta
+   * conexão e este início para sem mandar oferta.
+   */
   async addViewer(id: string) {
+    if (this.closed) return;
     const old = this.viewers.get(id);
     const label = old?.label ?? `Espectador ${++this.seq}`;
     if (old) this.closeViewer(old, false);
@@ -265,23 +269,21 @@ export class Relay {
       // repasse direto: nada de segurar pacotes no repetidor
       bandwidthEstimator: 'none',
       // 3 s do que foi enviado: o espectador espera 1 s antes de mostrar e pode pedir de novo
-      // várias vezes nesse tempo (16 Mbps × 3 s ≈ 6 MB e ~5.000 pacotes por espectador)
+      // várias vezes nesse tempo (14 Mbps × 3 s ≈ 5 MB e ~4.500 pacotes por espectador)
       retransmissionHistory: { durationMs: 3000, maxPackets: 8192, maxBytes: 8 * 1024 * 1024, minRetransmitIntervalMs: 30 },
       // werift 0.29 descarta quando `perda/100 < Math.random()` (invertido): 85 = 15% de perda
       ...(this.opts.testViewerLossPct ? { debug: { outboundPacketLoss: 100 - this.opts.testViewerLossPct } } : {}),
     });
+    // tudo síncrono até entrar no mapa
     const video = pc.addTransceiver('video', { direction: 'sendonly' });
-    if (this.upVideo) await video.sender.replaceTrack(this.upVideo.track);
-    const audio: RTCRtpTransceiver[] = [];
-    for (let i = 0; i < MAX_AUDIO_TRACKS; i++) {
-      const t = pc.addTransceiver('audio', { direction: 'sendonly' });
-      const src = this.upAudio[i];
-      if (src) await t.sender.replaceTrack(src);
-      audio.push(t);
-    }
+    const audio = Array.from({ length: MAX_AUDIO_TRACKS }, () => pc.addTransceiver('audio', { direction: 'sendonly' }));
     const dc = pc.createDataChannel('control', { ordered: true });
-    const v: Viewer = { id, label, pc, video, audio, dc, state: 'connecting', retries: old?.retries ?? 0 };
+    const retries = old?.retries ?? 0;
+    // nova tentativa depois de cair (ver 'failed'): continua "reconectando" na tela até ligar
+    const v: Viewer = { id, label, pc, video, audio, dc, state: retries > 0 ? 'reconnecting' : 'connecting', retries };
     this.viewers.set(id, v);
+    /** Outro addViewer do mesmo espectador ou close() já fechou esta conexão. */
+    const replaced = () => this.closed || this.viewers.get(id) !== v;
 
     video.sender.onPictureLossIndication.subscribe(() => {
       const now = Date.now();
@@ -320,7 +322,7 @@ export class Relay {
         // recomeça a conexão com o mesmo espectador (algumas tentativas)
         if (v.retries++ < 3) {
           v.state = 'reconnecting';
-          void this.addViewer(id);
+          void this.addViewer(id).catch((e) => this.opts.log('viewer-add-error', { message: errMessage(e) }));
         } else {
           this.opts.log('viewer-failed');
           this.closeViewer(v);
@@ -328,16 +330,29 @@ export class Relay {
       }
       this.publish();
     });
-    await pc.setLocalDescription(await pc.createOffer());
-    this.opts.signal({ type: 'offer', viewerId: id, sdp: pc.localDescription!.sdp });
-    this.publish();
+    try {
+      if (this.upVideo) await video.sender.replaceTrack(this.upVideo.track);
+      for (let i = 0; i < MAX_AUDIO_TRACKS; i++) {
+        const src = this.upAudio[i];
+        if (src) await audio[i]!.sender.replaceTrack(src);
+      }
+      if (replaced()) return;
+      await pc.setLocalDescription(await pc.createOffer());
+      if (replaced()) return;
+      this.opts.signal({ type: 'offer', viewerId: id, sdp: pc.localDescription!.sdp });
+      this.publish();
+    } catch (e) {
+      if (replaced()) return; // conexão fechada no meio: erro esperado
+      this.opts.log('viewer-add-error', { message: errMessage(e) });
+      this.closeViewer(v);
+    }
   }
 
   async onAnswer(id: string, sdp: string) {
     const v = this.viewers.get(id);
     if (!v) return;
     // aparelhos com outro nível H.264 (TV Box, emulador) seriam recusados: ver normalizeH264AnswerLevels
-    await v.pc.setRemoteDescription({ type: 'answer', sdp: normalizeH264AnswerLevels(sdp, BASELINE, CONSTRAINED_BASELINE) }).catch((e) => this.opts.log('viewer-answer-error', { message: String(e?.message ?? e) }));
+    await v.pc.setRemoteDescription({ type: 'answer', sdp: normalizeH264AnswerLevels(sdp, BASELINE, CONSTRAINED_BASELINE) }).catch((e) => this.opts.log('viewer-answer-error', { message: errMessage(e) }));
   }
 
   async onIce(id: string, candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null } | null) {
@@ -542,16 +557,17 @@ export class Relay {
   private linkAt = Date.now();
 
   /**
-   * Perda e RTT do último relatório RTCP de cada espectador, e quanto o codificador está
-   * mandando agora. Chamado ~1×/s; o app decide a taxa (BitrateGovernor).
+   * Chamado ~1×/s; o app decide a taxa (BitrateGovernor). Por espectador ligado: perda e
+   * reenvios desde a leitura anterior, RTT e o contador de relatórios RTCP (TV Box: só se a
+   * fila do DataChannel está enchendo). E quanto o codificador mandou nesse intervalo.
    */
-  async linkStats(): Promise<{ sentKbps: number; links: Array<{ id: string; lossPct: number | null; retxPct?: number | null; rttMs: number | null; reports?: number; backlog?: boolean }> }> {
+  async linkStats(): Promise<RelayLinks> {
     const now = Date.now();
     const dt = Math.max(0.001, (now - this.linkAt) / 1000);
     const sentKbps = Math.round((this.linkBytes * 8) / dt / 1000);
     this.linkBytes = 0;
     this.linkAt = now;
-    const links: Array<{ id: string; lossPct: number | null; retxPct?: number | null; rttMs: number | null; reports?: number; backlog?: boolean }> = [];
+    const links: RelayLinks['links'] = [];
     for (const v of this.viewers.values()) {
       if (v.state !== 'live' && v.state !== 'unstable') continue;
       if (v.mse) {
@@ -629,6 +645,7 @@ export class Relay {
   }
 
   async close() {
+    this.closed = true;
     for (const v of this.viewers.values()) {
       this.sendTo(v, { type: 'ending' });
       void v.pc.close().catch(() => {});
@@ -643,7 +660,6 @@ export class Relay {
   }
 }
 
-/** Caminho da conexão do espectador: direto (host/srflx) ou pelo servidor TURN (relay). */
 /** Endereço da rede da casa (ou nome mDNS ".local", que só resolve na mesma rede). */
 function isLanAddress(addr: string): boolean {
   if (/\.local$/i.test(addr)) return true;
@@ -655,8 +671,8 @@ function isLanAddress(addr: string): boolean {
 }
 
 /**
- * Por onde o espectador está ligado: `rede` = "local" (mesma casa), "internet" ou "turn".
- * Não grava o IP, só a classificação.
+ * Por onde o espectador está ligado: `via_rede` = tipo do candidato deste lado (host, srflx ou
+ * relay) e `rede` = "local" (mesma casa), "internet" ou "turn". Não grava o IP, só a classificação.
  */
 async function pathOf(v: Viewer): Promise<{ via_rede?: string; rede?: string }> {
   try {
@@ -684,16 +700,21 @@ async function pathOf(v: Viewer): Promise<{ via_rede?: string; rede?: string }> 
 }
 
 /**
- * O vídeo chega do codificador por UDP no próprio PC (loopback). O Windows dá a cada socket
- * UDP um buffer de recepção pequeno (~64 KB ≈ 20 ms de vídeo numa rajada de quadro-chave):
- * se o processo principal se ocupa um pouco mais que isso (o log mostra pausas de 100–160 ms),
- * os pacotes que chegam nesse meio-tempo transbordam e somem para TODOS os espectadores.
- * Em 2026-12-03 02:43, ~4% dos pacotes sumiram assim e a imagem congelou 7 s nos dois
- * espectadores (o de casa e o do 4G) ao mesmo tempo. Com alguns MB, aguenta pausas de >1 s.
- * Retorna o tamanho que o Windows aceitou (KB), ou 0 se não achou o socket.
+ * Buffer de recepção do vídeo que chega do codificador por UDP no próprio PC (loopback).
+ * O Windows dá a cada socket UDP um buffer pequeno (~64 KB ≈ 20 ms de vídeo numa rajada de
+ * quadro-chave): se o processo principal se ocupa um pouco mais que isso (o log mostra pausas
+ * de 100–160 ms), os pacotes que chegam nesse meio-tempo transbordam e somem para TODOS os
+ * espectadores. Em 2026-12-03 02:43, ~4% dos pacotes sumiram assim e a imagem congelou 7 s nos
+ * dois espectadores (o de casa e o do 4G) ao mesmo tempo. Com alguns MB, aguenta pausas de >1 s.
  */
 const UPSTREAM_RECV_BUFFER = 8 * 1024 * 1024;
+/** Fila de envio para cada espectador: aguenta a rajada de um quadro-chave sem descartar. */
 const VIEWER_SEND_BUFFER = 4 * 1024 * 1024;
+
+/**
+ * Aumenta o buffer de recepção (`recv`) ou de envio (`send`) dos sockets UDP da conexão.
+ * Retorna o tamanho que o Windows aceitou (KB), ou 0 se não achou o socket.
+ */
 function enlargeUdpBuffers(pc: RTCPeerConnection, bytes: number, kind: 'recv' | 'send' = 'recv'): number {
   let kb = 0;
   for (const t of ((pc as any).iceTransports ?? []) as any[]) {

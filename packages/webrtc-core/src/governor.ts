@@ -51,7 +51,7 @@ export const LOSS_CLEAN_PCT = 1;
 export const RETX_CONGESTED_PCT = 20;
 /** Reenvios acima disso seguram a taxa onde está (não sobe). */
 export const RETX_CLEAN_PCT = 10;
-/** Fila (RTT acima do mínimo) que já gera travadinha com a folga de 150 ms do espectador. */
+/** Fila (RTT acima do mínimo) a partir da qual a taxa cai: o modem já está enchendo. */
 export const QUEUE_CONGESTED_MS = 150;
 export const QUEUE_CLEAN_MS = 60;
 /** Leituras ruins seguidas (~1/s) antes de reduzir. */
@@ -272,10 +272,12 @@ export class BitrateGovernor {
       const next = Math.max(floor, Math.round(from * DOWN_FACTOR));
       this.lastDown = now;
       if (next >= this.cap) return null;
-      const who = kind === 'fila' ? wq! : wp;
+      // 'perda' sem ninguém perdendo de verdade = só a TV Box com fila cheia (backlog): a culpa é
+      // dela, não do primeiro da lista (no empate, `wp` é só quem veio primeiro)
+      const who = kind === 'fila' ? wq! : wp && wp.perda >= 1 ? wp : null;
       if (!this.episode || (kind === 'fila' && this.episode.kind === 'perda')) {
         // TV Box com fila cheia (backlog) não entra na conta do "não ajudou": lá baixar sempre ajuda
-        const startScore = who && who[kind] >= 1 ? who[kind] : 0;
+        const startScore = who ? who[kind] : 0;
         this.episode = { startCap: this.episode?.startCap ?? this.cap, kind, link: who?.id ?? backlogId, startScore, evalFrom: null, sum: 0, qsum: 0, n: 0 };
       }
       this.cap = next;

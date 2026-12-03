@@ -241,15 +241,16 @@ export class FocusWatcher {
   }
 }
 
-export function helperErrorText(code: string): string {
+/** Erro do helper em texto para a tela (vale para o jogo, o Discord ou outro programa). */
+function helperErrorText(code: string): string {
   switch (code) {
     case 'UNSUPPORTED_OS':
-      return 'Seu Windows não suporta captura do áudio apenas do jogo (requer Windows 10 2004 ou mais novo).';
+      return 'Seu Windows não suporta captura do áudio de um programa só (requer Windows 10 2004 ou mais novo).';
     case 'PROCESS_NOT_FOUND':
-      return 'Não encontrei o processo do jogo. Ele está aberto?';
+      return 'Não encontrei o processo do programa. Ele está aberto?';
     case 'ACTIVATION_FAILED':
-      return 'O Windows recusou a captura do áudio do jogo.';
+      return 'O Windows recusou a captura do áudio do programa.';
     default:
-      return 'Falha ao capturar o áudio do jogo.';
+      return 'Falha ao capturar o áudio do programa.';
   }
 }

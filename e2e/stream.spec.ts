@@ -54,7 +54,7 @@ async function startHost(browser: Browser): Promise<Page> {
       { name: 'Counter-Strike 2', track: tone(440) },
       { name: 'Spotify', track: tone(660) },
     ];
-    // um PeerConnection por espectador (como o app)
+    // um PeerConnection por espectador (host de teste simples: cobre a página e a sinalização; o repetidor está em relay.spec.ts)
     const peers = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel; at: RTCRtpTransceiver[] }>();
     w.peerCount = () => peers.size;
     w.control = (m: any) => {
@@ -212,22 +212,28 @@ test('celular: layout em pé e deitado', async ({ browser }) => {
   const v = await ctx.newPage();
   await v.goto(`${srv.localOrigin}/r/${roomId}`);
   await expect.poll(() => viewerState(v), { timeout: 15_000 }).toBe('live');
-  await v.waitForTimeout(1500);
   const vp = v.viewportSize()!;
-  const box = await v.locator('#video').boundingBox();
-  const bar = await v.locator('#bar').boundingBox();
   // em pé: vídeo ocupa a largura toda e a barra fica abaixo dele, visível
-  expect(Math.round(box!.width)).toBe(vp.width);
-  expect(bar!.y).toBeGreaterThanOrEqual(box!.y + box!.height - 1);
-  expect(await v.locator('#bar').evaluate((el) => getComputedStyle(el).opacity)).toBe('1');
+  // (espera o layout assentar em vez de um tempo fixo)
+  const portrait = async () => {
+    const box = await v.locator('#video').boundingBox();
+    const bar = await v.locator('#bar').boundingBox();
+    return {
+      fullWidth: !!box && Math.round(box.width) === vp.width,
+      barBelow: !!box && !!bar && bar.y >= box.y + box.height - 1,
+    };
+  };
+  await expect.poll(portrait, { timeout: 10_000 }).toEqual({ fullWidth: true, barBelow: true });
+  await expect(v.locator('#bar')).toHaveCSS('opacity', '1');
   // botões com área de toque ≥ 44 px
   const fs = await v.locator('#fs').boundingBox();
   expect(fs!.height).toBeGreaterThanOrEqual(44);
   await v.screenshot({ path: 'test-results/mobile-portrait.png' });
   await v.setViewportSize({ width: vp.height, height: vp.width });
-  await v.waitForTimeout(500);
-  const land = await v.locator('#video').boundingBox();
-  expect(Math.round(land!.height)).toBe(vp.width);
+  // deitado: o vídeo ocupa a altura toda
+  await expect
+    .poll(async () => Math.round((await v.locator('#video').boundingBox())?.height ?? 0), { timeout: 10_000 })
+    .toBe(vp.width);
   await v.screenshot({ path: 'test-results/mobile-landscape.png' });
 });
 

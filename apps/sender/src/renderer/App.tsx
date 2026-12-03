@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Check, Copy, FileText, Gamepad2, Headphones, Info, Mic, Monitor, Pause, Play, Plus, RefreshCw, Settings as SettingsIcon, Square, Users, X } from 'lucide-react';
-import { MAX_AUDIO_TRACKS, VIDEO_PRESETS, type PresetId } from '@cs/protocol';
-import type { AudioWindow, SettingsView, SourceInfo } from '../shared/api';
-import { Broadcaster, MIC, type Phase, type Snapshot } from './broadcaster';
+import { DEFAULT_PRESET, MAX_AUDIO_TRACKS, VIDEO_PRESETS, type PresetId } from '@cs/protocol';
+import type { AudioWindow, Settings, SettingsView, SourceInfo } from '../shared/api';
+import { Broadcaster, GAME_TITLE_RE, MIC, type Phase, type Snapshot } from './broadcaster';
 import { SettingsDialog } from './SettingsDialog';
 
 const PHASE: Record<Phase, { text: string; cls: string }> = {
@@ -12,10 +12,9 @@ const PHASE: Record<Phase, { text: string; cls: string }> = {
   live: { text: 'Ao vivo', cls: 'badge-live' },
   error: { text: 'Erro', cls: 'badge-danger' },
 };
-const GAME_RE = /counter-strike|cs2/i;
 /** Nome curto de um programa a partir do título da janela. */
 const shortName = (title: string) =>
-  GAME_RE.test(title) ? 'Counter-Strike 2' : title.split(/ [-–—|] /).pop()!.trim().slice(0, 40) || title.slice(0, 40);
+  GAME_TITLE_RE.test(title) ? 'Counter-Strike 2' : title.split(/ [-–—|] /).pop()!.trim().slice(0, 40) || title.slice(0, 40);
 
 /** Programas com chave própria: não se repetem em "Outros programas" (nomes de FRIENDLY no main). */
 const OWN_SWITCH_TITLES = new Set(['Counter-Strike 2', 'Discord']);
@@ -87,7 +86,7 @@ export function App() {
 
   const refreshAudio = useCallback(async () => {
     const list = await window.api.listAudioWindows();
-    list.sort((a, b) => Number(GAME_RE.test(b.title)) - Number(GAME_RE.test(a.title)));
+    list.sort((a, b) => Number(GAME_TITLE_RE.test(b.title)) - Number(GAME_TITLE_RE.test(a.title)));
     setAudioWindows(list);
     setAudioPick((cur) => cur.filter((h) => list.some((w) => w.hwnd === h)));
   }, []);
@@ -108,8 +107,9 @@ export function App() {
     if (selected) void window.api.selectSource(selected);
   }, [selected]);
 
-  // jogo e Discord ficam fora da lista "Outros programas" (têm chave própria)
-  const allAudio = audioWindows.filter((w) => !OWN_SWITCH_TITLES.has(w.title));
+  // jogo e Discord ficam fora da lista "Outros programas" (têm chave própria).
+  // Memorizado: uma lista nova a cada desenho fazia o efeito do áudio (abaixo) rodar sempre.
+  const allAudio = useMemo(() => audioWindows.filter((w) => !OWN_SWITCH_TITLES.has(w.title)), [audioWindows]);
   const sendMic = settings?.sendMic ?? false;
   const sendGame = settings?.sendGameAudio ?? false;
   const sendDiscord = settings?.sendDiscordAudio ?? false;
@@ -155,11 +155,11 @@ export function App() {
     ]);
   }, [audioPick, allAudio, sendGame, gameId, sendDiscord, discordId, sendMic, maxPrograms, bc]);
 
-  async function toggleMic(on: boolean) {
-    setSettings(await window.api.saveSettings({ sendMic: on }));
-  }
-  async function saveAudioSwitch(patch: { sendGameAudio?: boolean; sendDiscordAudio?: boolean }) {
-    setSettings(await window.api.saveSettings(patch));
+  /** Salva uma preferência e já usa a resposta (o processo principal confere os valores). */
+  async function saveSettings(patch: Partial<Settings>): Promise<SettingsView> {
+    const next = await window.api.saveSettings(patch);
+    setSettings(next);
+    return next;
   }
 
   const active = snap.phase !== 'idle' && snap.phase !== 'error';
@@ -175,13 +175,15 @@ export function App() {
     if (slot.state === 'starting') return { tone: 'ready', text: 'Ligando…' };
     return { tone: 'live', text: 'Transmitindo' };
   }
-  const preset = settings?.presetId ?? '1080p30';
+  const preset = settings?.presetId ?? DEFAULT_PRESET;
   const stats = snap.stats;
 
   async function choosePreset(id: PresetId) {
-    const next = await window.api.saveSettings({ presetId: id, maxBitrateKbps: VIDEO_PRESETS[id].bitrateKbps });
-    setSettings(next);
-    if (active) await bc.setPreset(id, next.maxBitrateKbps);
+    // o mesmo de novo: nada a fazer (antes voltava o ritmo da captura ao início e sumia o aviso de taxa)
+    if (id === preset) return;
+    // a taxa segue o preset (o processo principal salva a dele)
+    const next = await saveSettings({ presetId: id });
+    if (active) await bc.setPreset(next.presetId);
   }
 
   async function copyLink() {
@@ -199,8 +201,7 @@ export function App() {
         : PHASE[snap.phase];
 
   async function toggleGameOnly(on: boolean) {
-    const next = await window.api.saveSettings({ gameOnly: on });
-    setSettings(next);
+    const next = await saveSettings({ gameOnly: on });
     bc.setGameOnly(next.gameOnly);
   }
   const available = allAudio.filter((w) => !audioPick.includes(w.hwnd));
@@ -288,7 +289,7 @@ export function App() {
                 title="Áudio do jogo"
                 on={sendGame}
                 disabled={!audioSupported}
-                onChange={(v) => void saveAudioSwitch({ sendGameAudio: v })}
+                onChange={(v) => void saveSettings({ sendGameAudio: v })}
                 status={statusOf(sendGame, gameId, 'O CS2 não está aberto · entra sozinho quando abrir')}
               />
               <AudioRow
@@ -296,7 +297,7 @@ export function App() {
                 title="Áudio do Discord"
                 on={sendDiscord}
                 disabled={!audioSupported}
-                onChange={(v) => void saveAudioSwitch({ sendDiscordAudio: v })}
+                onChange={(v) => void saveSettings({ sendDiscordAudio: v })}
                 status={statusOf(sendDiscord, discordId, 'O Discord não está aberto · entra sozinho quando abrir')}
                 note={sendDiscord ? 'Quem assiste ouve a sua call. Se ele estiver na mesma call, vai ouvir eco.' : undefined}
               />
@@ -304,7 +305,7 @@ export function App() {
                 icon={<Mic size={18} />}
                 title="Meu microfone"
                 on={sendMic}
-                onChange={(v) => void toggleMic(v)}
+                onChange={(v) => void saveSettings({ sendMic: v })}
                 status={statusOf(sendMic, MIC, '')}
               />
             </div>
@@ -345,7 +346,7 @@ export function App() {
 
           <div className="actions">
             {!active ? (
-              <button className="btn btn-primary grow" disabled={!selected} onClick={() => void bc.start(preset, settings?.maxBitrateKbps ?? 8000)}>
+              <button className="btn btn-primary grow" disabled={!selected} onClick={() => void bc.start(preset)}>
                 <Play size={16} /> Iniciar
               </button>
             ) : (

@@ -2,7 +2,8 @@ import { test, expect, type Browser, type Page } from '@playwright/test';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSignalingServer, type SignalingServer } from '../packages/signaling/src/index';
-import { Relay, type ViewerStatus } from '../apps/sender/src/main/relay';
+import { Relay } from '../apps/sender/src/main/relay';
+import type { RelayViewer } from '../apps/sender/src/shared/api';
 import { BitrateGovernor } from '../packages/webrtc-core/src/governor';
 
 /**
@@ -15,7 +16,7 @@ const viewerDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '../di
 let srv: SignalingServer;
 let relay: Relay;
 let roomPath: string;
-let viewersNow: ViewerStatus[] = [];
+let viewersNow: RelayViewer[] = [];
 let relayLog: Array<{ event: string; data?: Record<string, unknown> }> = [];
 
 test.beforeEach(async () => {
@@ -140,13 +141,25 @@ test('repetidor: quem entra depois recebe imagem logo (quadro-chave sob demanda)
     .poll(() => late.evaluate(() => (document.getElementById('video') as HTMLVideoElement).videoWidth), { timeout: 15_000 })
     .toBeGreaterThan(0);
   console.log('imagem para quem entrou depois em', Date.now() - t0, 'ms');
-  // a medição conta o pedido de quadro-chave da entrada e o quadro-chave que o codificador mandou
-  await late.waitForTimeout(500);
-  const perf: any = await relay.perfReport();
-  console.log('perf:', JSON.stringify(perf.codificador), JSON.stringify(perf.pedidosChave));
-  expect(perf.pedidosChave.entrada).toBeGreaterThan(0);
-  expect(perf.codificador.chaves).toBeGreaterThan(0);
-  expect(perf.codificador.chaveKB).toBeGreaterThan(0);
+  // a medição conta o pedido de quadro-chave da entrada e o quadro-chave que o codificador mandou.
+  // Cada relatório zera a contagem, então soma os relatórios até aparecerem os dois.
+  const seen = { entrada: 0, chaves: 0, chaveKB: 0 };
+  await expect
+    .poll(
+      async () => {
+        const perf: any = await relay.perfReport();
+        seen.entrada += perf.pedidosChave.entrada ?? 0;
+        seen.chaves += perf.codificador.chaves ?? 0;
+        seen.chaveKB = Math.max(seen.chaveKB, perf.codificador.chaveKB ?? 0);
+        return seen.entrada > 0 && seen.chaves > 0 && seen.chaveKB > 0;
+      },
+      { timeout: 10_000 },
+    )
+    .toBe(true);
+  console.log('perf (somado):', JSON.stringify(seen));
+  expect(seen.entrada).toBeGreaterThan(0);
+  expect(seen.chaves).toBeGreaterThan(0);
+  expect(seen.chaveKB).toBeGreaterThan(0);
 });
 
 test('repetidor: espectador que só aceita Constrained Baseline (como o Safari) também recebe imagem', async ({ browser }) => {

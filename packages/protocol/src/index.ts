@@ -5,7 +5,6 @@ import { z } from 'zod';
  * - aleatório: 128 bits em base64url (22 caracteres), ou
  * - nome escolhido pelo transmissor (ex.: "teamlibid"): 3–32 caracteres a-z, 0-9 e hífen.
  */
-export const RANDOM_ROOM_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 export const ROOM_SLUG_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
 export const ROOM_ID_RE = /^(?:[A-Za-z0-9_-]{22}|[a-z0-9][a-z0-9-]{2,31})$/;
 export const RESUME_KEY_RE = /^[A-Za-z0-9_-]{22,64}$/;
@@ -128,13 +127,6 @@ export const ControlMessageSchema = z.discriminatedUnion('type', [
   /** "Só o jogo": o transmissor saiu do jogo (alt-tab) — vídeo parado até voltar. */
   z.object({ type: z.literal('away') }),
   z.object({ type: z.literal('back') }),
-  z.object({
-    type: z.literal('quality'),
-    width: z.number(),
-    height: z.number(),
-    fps: z.number(),
-    bitrateKbps: z.number(),
-  }),
   z.object({ type: z.literal('tracks'), tracks: z.array(AudioTrackInfoSchema).max(MAX_AUDIO_TRACKS) }),
 ]);
 export type ControlMessage = z.infer<typeof ControlMessageSchema>;
@@ -157,7 +149,7 @@ export function parseMessage<T>(schema: z.ZodType<T>, raw: unknown): T | null {
 /** Presets de vídeo. Bitrates em kbps. */
 export const VIDEO_PRESETS = {
   // O codificador da placa usa H.264 Baseline (sem CABAC: ~15% menos eficiente que o High) e o CS
-  // tem muito movimento. Taxas pensadas em ~0,15 bit/pixel/quadro a 30 FPS e ~0,13 a 60 FPS, para
+  // tem muito movimento. Taxas pensadas em ~0,15–0,18 bit/pixel/quadro a 30 FPS e ~0,13–0,15 a 50 FPS, para
   // não aparecer bloco nem "borrão" nas viradas. Em cena parada o codificador gasta bem menos.
   // Se a internet de quem envia (ou de quem assiste) não der conta, o repetidor baixa só a taxa
   // (ver BitrateGovernor), sem mexer na resolução nem no FPS.
@@ -175,4 +167,5 @@ export const DEFAULT_PRESET: PresetId = '1080p30';
 /** Presets que existiram e saíram: quem tinha um deles salvo passa para o equivalente. */
 export const LEGACY_PRESETS: Readonly<Record<string, PresetId>> = { '1080p60': '1080p50', '720p60': '720p50' };
 export const MIN_BITRATE_KBPS = 1500;
-export const MAX_BITRATE_KBPS = 16000;
+/** Teto de taxa: o maior preset (1080p50) usa 14 Mbps. */
+export const MAX_BITRATE_KBPS = 14000;

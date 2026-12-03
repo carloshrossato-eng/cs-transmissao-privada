@@ -33,7 +33,6 @@ const statsBox = $('stats');
 const tracksBtn = $<HTMLButtonElement>('tracks-btn');
 const tracksPanel = $('tracks');
 const trackList = $('track-list');
-const toast = $('toast');
 const fsBtn = $<HTMLButtonElement>('fs');
 const stateBadge = $('state');
 const stateText = $('state-text');
@@ -48,14 +47,6 @@ function paintIcons(root: ParentNode = document) {
   });
 }
 paintIcons();
-
-let toastTimer: number | undefined;
-function showToast(text: string, ms = 3500) {
-  toast.textContent = text;
-  toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (toast.hidden = true), ms);
-}
 
 const store = {
   get(k: string): string | null {
@@ -373,6 +364,13 @@ let reconnectStartedAt = 0;
 let reconnectAttempt = 0;
 let reconnectTimer: number | undefined;
 const RECONNECT_WINDOW_MS = 30_000;
+/**
+ * Conexão de vídeo em 'failed' por esse tempo sem oferta nova: o repetidor desistiu (tenta 3 vezes
+ * e fecha só a conexão de vídeo, a sinalização continua aberta e ninguém mais manda oferta).
+ * Fecha a sinalização: a reconexão entra de novo na sala e isso traz uma oferta nova.
+ */
+const PC_FAILED_REJOIN_MS = 15_000;
+let failTimer: number | undefined;
 
 function wsSend(msg: unknown) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
@@ -403,6 +401,7 @@ function connect() {
     sock.send(JSON.stringify(resumeKey ? { type: 'join', roomId, resumeKey } : { type: 'join', roomId }));
   };
   sock.onmessage = (ev) => {
+    if (ws !== sock) return; // socket antigo (já substituído ou fechado por closeAll)
     const msg = parseMessage(ServerToViewerSchema, String(ev.data));
     if (msg) void onServerMessage(msg);
   };
@@ -494,14 +493,14 @@ function createPc(): RTCPeerConnection {
   p.onicecandidate = (ev) => wsSend({ type: 'ice', candidate: ev.candidate ? ev.candidate.toJSON() : null });
   p.ondatachannel = (ev) => {
     const dc = ev.channel;
+    if (dc.label !== 'control') return;
     controlDc = dc;
     dc.onmessage = (m) => {
       const c = parseMessage(ControlMessageSchema, String(m.data));
       if (!c) return;
       if (c.type === 'paused') setState('paused');
       else if (c.type === 'away') setState('away');
-      else if (c.type === 'back') setState('live');
-      else if (c.type === 'resumed') setState('live');
+      else if (c.type === 'back' || c.type === 'resumed') setState('live');
       else if (c.type === 'ending') {
         closeAll();
         setState('ended');
@@ -512,11 +511,18 @@ function createPc(): RTCPeerConnection {
     if (pc !== p || TERMINAL.includes(state)) return;
     const s = p.connectionState;
     if (s === 'connected') {
+      clearTimeout(failTimer);
       if (state === 'unstable' || state === 'reconnecting') setState('live');
     } else if (s === 'disconnected') {
       if (state === 'live') setState('unstable');
     } else if (s === 'failed') {
       setState('reconnecting', 'A conexão de vídeo caiu. Aguardando o transmissor reconectar.');
+      clearTimeout(failTimer);
+      const sock = ws;
+      // se a sinalização já caiu (ou já foi trocada), a própria reconexão traz a oferta nova
+      failTimer = window.setTimeout(() => {
+        if (pc === p && ws === sock) sock?.close();
+      }, PC_FAILED_REJOIN_MS);
     }
   };
   pc = p;
@@ -525,17 +531,15 @@ function createPc(): RTCPeerConnection {
 }
 
 /**
- * Ajusta a resposta SDP: Opus estéreo 128 kbps e, no vídeo H.264, taxa inicial de 3 Mbps
- * (o WebRTC começa em ~300 kbps e leva segundos para subir; com isso a imagem fica nítida logo).
+ * Pede Opus estéreo na resposta SDP: o Chrome monta o decodificador de áudio pela própria
+ * resposta e, sem stereo=1, toca em mono. Só isso tem efeito aqui: o repetidor (werift, sem
+ * estimador de banda) só repassa os pacotes como chegam, sem recodificar, então taxa inicial
+ * de vídeo ou taxa do Opus na resposta não mudam nada.
  */
 function tuneAnswer(sdp: string): string {
-  return sdp
-    .replace(/a=fmtp:(\d+) (.*useinbandfec=1.*)/g, (line, pt: string, params: string) =>
-      /stereo=1/.test(params) ? line : `a=fmtp:${pt} ${params};stereo=1;sprop-stereo=1;maxaveragebitrate=128000`,
-    )
-    .replace(/a=fmtp:(\d+) (.*packetization-mode=1.*)/g, (line, pt: string, params: string) =>
-      /x-google-start-bitrate/.test(params) ? line : `a=fmtp:${pt} ${params};x-google-start-bitrate=3000`,
-    );
+  return sdp.replace(/a=fmtp:(\d+) (.*useinbandfec=1.*)/g, (line, pt: string, params: string) =>
+    /stereo=1/.test(params) ? line : `a=fmtp:${pt} ${params};stereo=1`,
+  );
 }
 
 async function answerOffer(p: RTCPeerConnection, sdp: string) {
@@ -578,6 +582,7 @@ video.addEventListener('playing', () => {
 });
 
 function closePc() {
+  clearTimeout(failTimer);
   pc?.close();
   pc = null;
   player?.destroy();
@@ -627,7 +632,14 @@ const PLAYBACK_REPORT_EVERY = 5; // a cada 5 leituras de 1 s
 let controlDc: RTCDataChannel | null = null;
 let statsTicks = 0;
 let presentedFrames = -1;
+
+/** App da TV Box (marca no user agent): sem barra nem painel na tela, então não mede nada. */
+const TV_APP = /CSTransmissaoTV\//.test(navigator.userAgent);
+// estilos do modo TV ficam no viewer.css (o CSP da página bloqueia <style> injetado pelo app)
+if (TV_APP) document.documentElement.classList.add('tv');
+
 (function watchPresented() {
+  if (TV_APP) return; // a TV não manda relatório: não gasta um callback por quadro à toa
   type Meta = { presentedFrames: number };
   const v = video as HTMLVideoElement & { requestVideoFrameCallback?: (cb: (now: number, meta: Meta) => void) => number };
   if (typeof v.requestVideoFrameCallback !== 'function') return;
@@ -667,10 +679,6 @@ function reportPlayback(rep: RTCStatsReport) {
     /* canal fechando */
   }
 }
-/** App da TV Box (marca no user agent): sem barra nem painel na tela, então não mede nada. */
-const TV_APP = /CSTransmissaoTV\//.test(navigator.userAgent);
-// estilos do modo TV ficam no viewer.css (o CSP da página bloqueia <style> injetado pelo app)
-if (TV_APP) document.documentElement.classList.add('tv');
 
 function startStats() {
   stopStats();
@@ -722,7 +730,7 @@ if (!ROOM_ID_RE.test(roomId)) setState('invalid');
 else if (VIDEO_MODE === 'none') setState('unsupported');
 else connect();
 
-// exposto só para os testes e2e
+// usado pelo app da TV (MainActivity lê getState()) e pelos testes e2e/smoke: não remover
 (window as any).__viewer = {
   getState: () => state,
   tracks: () => [...audioTracks.values()].map((t) => ({ mid: t.mid, name: t.name, active: t.active, muted: t.el.muted })),

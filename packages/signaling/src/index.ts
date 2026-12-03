@@ -359,8 +359,10 @@ export async function createSignalingServer(opts: SignalingOptions): Promise<Sig
       clearInterval(heartbeat);
       for (const ws of wss.clients) ws.terminate();
       wss.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      // fecha as conexões HTTP abertas junto, senão uma requisição em andamento segura o fim
+      const done = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections?.();
+      await done;
     },
   };
 }

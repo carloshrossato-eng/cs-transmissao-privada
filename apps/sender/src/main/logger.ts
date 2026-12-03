@@ -22,7 +22,7 @@ export const startFileName = (d: Date) => `${pad(d.getHours())}h${pad(d.getMinut
 const clock = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
 
 export class Logger {
-  readonly root: string;
+  private readonly root: string;
   readonly file: string;
   private out: WriteStream | null = null;
   private bytes = 0;
@@ -30,6 +30,8 @@ export class Logger {
 
   constructor(userData: string, private echo = false, now = new Date()) {
     this.root = path.join(userData, 'logs');
+    // terminal fechado no meio (EPIPE): para de ecoar em vez de derrubar o app
+    if (echo) process.stdout.on('error', () => (this.echo = false));
     const dir = path.join(this.root, dayFolderName(now));
     let file = path.join(dir, startFileName(now));
     let fd: number | null = null;
@@ -59,13 +61,14 @@ export class Logger {
     const line = `${clock(new Date())} ${event}${data ? ' ' + JSON.stringify(data) : ''}\n`;
     if (this.echo) process.stdout.write(line);
     if (this.full || !this.out) return;
-    if (this.bytes + line.length > MAX_BYTES) {
+    const size = Buffer.byteLength(line);
+    if (this.bytes + size > MAX_BYTES) {
       this.full = true;
       this.out.write(`${clock(new Date())} log-cheio {"limiteMB":${MAX_BYTES / 1024 / 1024}}\n`);
       return;
     }
     this.out.write(line);
-    this.bytes += line.length;
+    this.bytes += size;
   }
 
   /** Grava o que falta (ao fechar o app). */

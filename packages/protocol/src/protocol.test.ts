@@ -54,6 +54,6 @@ describe('protocolo', () => {
 
   it('valida mensagens de controle', () => {
     expect(parseMessage(ControlMessageSchema, { type: 'paused' })).toEqual({ type: 'paused' });
-    expect(parseMessage(ControlMessageSchema, { type: 'quality', width: 1 })).toBeNull();
+    expect(parseMessage(ControlMessageSchema, { type: 'hack' })).toBeNull();
   });
 });

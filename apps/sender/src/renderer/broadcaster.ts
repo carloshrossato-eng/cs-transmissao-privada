@@ -1,10 +1,28 @@
-import { MAX_AUDIO_TRACKS, MIN_BITRATE_KBPS, VIDEO_PRESETS, type ControlMessage, type PresetId, type ServerToHost } from '@cs/protocol';
-import { applyEncodingTarget, BitrateGovernor, captureFps, DEGRADATION_FALLBACKS, isHardwareEncoder, sampleVideoStats, type Degradation, type StatsSample } from '@cs/webrtc-core';
+import {
+  DEFAULT_PRESET,
+  MAX_AUDIO_TRACKS,
+  MAX_BITRATE_KBPS,
+  MIN_BITRATE_KBPS,
+  VIDEO_PRESETS,
+  type ControlMessage,
+  type PresetId,
+  type ServerToHost,
+} from '@cs/protocol';
+import {
+  applyEncodingTarget,
+  BitrateGovernor,
+  captureFps,
+  DEGRADATION_FALLBACKS,
+  isHardwareEncoder,
+  sampleVideoStats,
+  WIN_TIMER_TICK_MS,
+  type Degradation,
+  type StatsSample,
+} from '@cs/webrtc-core';
 import type { EncoderCounters, RelayLinks, RelayViewer } from '../shared/api';
 import { AudioHub } from './game-audio';
 
 export type Phase = 'idle' | 'starting' | 'waiting' | 'live' | 'error';
-export type ViewerState = RelayViewer['state'];
 
 export interface Notice {
   id: string;
@@ -12,13 +30,11 @@ export interface Notice {
   text: string;
 }
 
-export type ViewerInfo = RelayViewer;
-
 export interface AudioSlotInfo {
   slot: string;
   hwnd: string;
   name: string;
-  state: 'starting' | 'on' | 'error';
+  state: 'starting' | 'on';
 }
 
 export interface Snapshot {
@@ -29,11 +45,10 @@ export interface Snapshot {
   viewerUrl: string | null;
   linkChanged: boolean;
   maxViewers: number;
-  viewers: ViewerInfo[];
+  viewers: RelayViewer[];
   /** Estatísticas do envio (uma codificação só, para todos). */
   stats: StatsSample | null;
   hardwareEncoder: boolean | null;
-  encoderImplementation: string | null;
   audio: AudioSlotInfo[];
   error: string | null;
   notices: Notice[];
@@ -53,8 +68,8 @@ interface Upstream {
   lastSample: StatsSample | null;
 }
 
-/** Títulos de janela do jogo (modo só o jogo). */
-const GAME_TITLE_RE = /counter-strike|cs2/i;
+/** Títulos de janela do jogo (modo só o jogo e nomes curtos na tela). */
+export const GAME_TITLE_RE = /counter-strike|cs2/i;
 const SLOTS = Array.from({ length: MAX_AUDIO_TRACKS }, (_, i) => `s${i}`);
 /** Escolha especial de áudio: o microfone (sua voz). */
 export const MIC = 'mic';
@@ -76,28 +91,32 @@ export class Broadcaster {
     viewers: [],
     stats: null,
     hardwareEncoder: null,
-    encoderImplementation: null,
     audio: [],
     error: null,
     notices: [],
   };
   private listeners = new Set<(s: Snapshot) => void>();
 
-  private preset: PresetId = '1080p30';
-  private maxBitrateKbps = 8000;
+  private preset: PresetId = DEFAULT_PRESET;
   private stream: MediaStream | null = null;
   private videoTrack: MediaStreamTrack | null = null;
   private up: Upstream | null = null;
   private gameOnly = true;
   private awayTimer: number | undefined;
+  /** Título da última janela em primeiro plano (para aplicar "Só o jogo" na hora em que é ligado). */
+  private focusTitle: string | null = null;
+  /** Muda a cada início/encerramento: o que estava no meio do caminho vê que ficou velho e para. */
   private startToken = 0;
+  private resuming = false;
   private statsTimer: number | undefined;
+  /** Codificador em uso (só para registrar no log quando muda). */
+  private encoderName: string | null = null;
   /**
    * Ritmo da captura. 'exato': pede o FPS do preset (com o relógio fino do Windows funcionando,
    * sai cravado e uniforme). 'folga': pede um pouco acima (`captureFps`) e codifica TODOS os
-   * quadros — com o relógio grosso a captura sai uniforme em 32/64 FPS, e cortar para 30/60 no
-   * codificador descartava 1 quadro a cada ~16 (um "pulinho" de 62 ms duas vezes por segundo).
-   * Troca sozinho conforme o FPS medido (ver checkCaptureRate).
+   * quadros — com o relógio grosso a captura sai uniforme em 32 FPS (preset 30) ou 64 (preset 50),
+   * e cortar para 30/50 no codificador descartava quadros (no 30, 1 a cada ~16: um "pulinho" de
+   * 62 ms duas vezes por segundo). Troca sozinho conforme o FPS medido (ver checkCaptureRate).
    */
   private capMode: 'exato' | 'folga' = 'exato';
   private capProbe: { t: number; total: number; low: number; high: number } | null = null;
@@ -121,8 +140,8 @@ export class Broadcaster {
   /** Preferências de degradação a tentar (a primeira que o navegador aceitar fica). */
   private degradations: Degradation[] = [...DEGRADATION_FALLBACKS];
   private degradationLogged = false;
-  /** Taxa conforme a rede dos espectadores (nunca acima da escolhida; resolução e FPS não mudam). */
-  private gov = new BitrateGovernor(8000, MIN_BITRATE_KBPS);
+  /** Taxa conforme a rede dos espectadores (nunca acima da do preset; resolução e FPS não mudam). */
+  private gov = new BitrateGovernor(VIDEO_PRESETS[DEFAULT_PRESET].bitrateKbps, MIN_BITRATE_KBPS);
 
   /** O link já abre de fora (o túnel avisou depois do início). */
   private tunnelOk = false;
@@ -203,18 +222,24 @@ export class Broadcaster {
   private get active() {
     return this.snap.phase !== 'idle' && this.snap.phase !== 'error';
   }
+  /** Taxa do preset (não há controle manual de taxa: o processo principal salva sempre a do preset). */
+  private get maxBitrateKbps(): number {
+    return VIDEO_PRESETS[this.preset].bitrateKbps;
+  }
 
   /* ---------- sessão ---------- */
 
-  async start(preset: PresetId, maxBitrateKbps: number) {
+  async start(preset: PresetId) {
     if (this.active) return;
+    // pego antes da captura: "Cancelar" durante a captura também invalida este início
+    const token = ++this.startToken;
     this.preset = preset;
-    this.maxBitrateKbps = maxBitrateKbps;
-    this.gov = new BitrateGovernor(maxBitrateKbps, MIN_BITRATE_KBPS);
+    this.gov = new BitrateGovernor(this.maxBitrateKbps, MIN_BITRATE_KBPS);
     this.set({ phase: 'starting', error: null, notices: [], paused: false, away: false, linkChanged: false, viewers: [], stats: null, hardwareEncoder: null });
     try {
-      await this.capture();
+      if (!(await this.capture(token))) return; // cancelado durante a captura
     } catch (e) {
+      if (token !== this.startToken) return; // cancelado: o erro não interessa mais
       this.set({ phase: 'idle' });
       this.notice({
         id: 'capture',
@@ -223,7 +248,6 @@ export class Broadcaster {
       });
       return;
     }
-    const token = ++this.startToken;
     this.tunnelOk = false;
     const res = await window.api.startSession();
     if (token !== this.startToken || (this.snap.phase as Phase) !== 'starting') return; // encerrado no meio
@@ -236,7 +260,7 @@ export class Broadcaster {
     try {
       await this.connectUpstream();
     } catch (e) {
-      this.fail(`Não foi possível preparar o envio: ${(e as Error).message}`);
+      if (token === this.startToken) this.fail(`Não foi possível preparar o envio: ${(e as Error).message}`);
       return;
     }
     if (token !== this.startToken) return;
@@ -250,16 +274,22 @@ export class Broadcaster {
   }
 
   async stop() {
+    this.teardown();
+    this.set({ phase: 'idle', viewerUrl: null, paused: false, away: false, viewers: [], linkChanged: false, audio: [], stats: null });
+    await window.api.endSession();
+  }
+
+  /** Desmonta tudo o que a sessão abriu (encerrar, sala fechada pelo servidor ou erro). */
+  private teardown() {
     this.startToken++;
     this.audioReady = false;
     this.deadAudio.clear();
+    this.focusTitle = null;
     this.closeUpstream();
     this.stopAllAudio();
     this.stopCapture();
     clearInterval(this.statsTimer);
     clearTimeout(this.awayTimer);
-    this.set({ phase: 'idle', viewerUrl: null, paused: false, away: false, viewers: [], linkChanged: false, audio: [], stats: null });
-    await window.api.endSession();
   }
 
   dispose() {
@@ -275,11 +305,21 @@ export class Broadcaster {
     return this.capMode === 'exato' ? fps : captureFps(fps);
   }
 
+  /** Restrições do vídeo: resolução máxima do preset e o FPS do ritmo de captura atual. */
+  private videoConstraints(): MediaTrackConstraints {
+    const p = VIDEO_PRESETS[this.preset];
+    const f = this.captureRate();
+    return { width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: f, max: f } };
+  }
+
   /**
    * A cada ~5 s compara o FPS que a captura entregou com o do preset:
-   * - 'exato' entregando 50–93% do pedido (relógio grosso: 30 → 21–26) duas vezes seguidas → 'folga';
-   * - 'folga' entregando mais de 110% (relógio fino voltou: 35/77) duas vezes seguidas → 'exato'.
+   * - 'exato' entregando 50–93% do pedido (relógio grosso: 30 → 21, 50 → 32) duas vezes seguidas → 'folga';
+   * - 'folga' entregando acima do meio do caminho entre o relógio grosso e o fino (30: 32 × 35 → 33,5;
+   *   50: 64 × 77 → 70,5) duas vezes seguidas → 'exato' (o relógio fino voltou).
    * Abaixo de 50% não decide nada (tela parada também entrega pouco quadro).
+   * (O limite antigo, 110% do preset, era passado pelos 64 do relógio grosso no preset 50, e o modo
+   * trocava sem parar a cada ~20 s.)
    */
   private checkCaptureRate() {
     const total = (this.videoTrack as any)?.stats?.totalFrames;
@@ -296,8 +336,11 @@ export class Broadcaster {
     if (now - p.t < CAPTURE_CHECK_MS) return;
     const fps = ((total - p.total) * 1000) / (now - p.t);
     const target = VIDEO_PRESETS[this.preset].fps;
+    // 'folga' pede `pedido`: o relógio fino entrega isso; o grosso arredonda o intervalo para ticks inteiros
+    const pedido = captureFps(target);
+    const grossa = 1000 / (Math.ceil(1000 / pedido / WIN_TIMER_TICK_MS) * WIN_TIMER_TICK_MS);
     p.low = this.capMode === 'exato' && fps >= target * 0.5 && fps < target * 0.93 ? p.low + 1 : 0;
-    p.high = this.capMode === 'folga' && fps > target * 1.1 ? p.high + 1 : 0;
+    p.high = this.capMode === 'folga' && fps > (grossa + pedido) / 2 ? p.high + 1 : 0;
     p.t = now;
     p.total = total;
     if (p.low < 2 && p.high < 2) return;
@@ -308,21 +351,23 @@ export class Broadcaster {
   }
 
   private async applyCaptureRate(measuredFps: number) {
-    const p = VIDEO_PRESETS[this.preset];
-    const f = this.captureRate();
-    await this.videoTrack?.applyConstraints({ width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: f, max: f } }).catch(() => {});
+    await this.videoTrack?.applyConstraints(this.videoConstraints()).catch(() => {});
     await this.applyParams();
-    window.api.logEvent('captura-ritmo', { modo: this.capMode, pedidoFps: f, medidoFps: Math.round(measuredFps * 10) / 10 });
+    window.api.logEvent('captura-ritmo', { modo: this.capMode, pedidoFps: this.captureRate(), medidoFps: Math.round(measuredFps * 10) / 10 });
   }
 
-  private async capture() {
-    const p = VIDEO_PRESETS[this.preset];
+  /**
+   * Abre a captura da fonte escolhida. Devolve false se a sessão foi encerrada (ou reiniciada)
+   * enquanto a captura abria: nesse caso a captura nova é fechada na hora e nada muda.
+   */
+  private async capture(token: number): Promise<boolean> {
     this.capMode = 'exato';
     this.capProbe = null;
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: this.captureRate(), max: this.captureRate() } },
-      audio: false,
-    });
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: this.videoConstraints(), audio: false });
+    if (token !== this.startToken) {
+      stream.getTracks().forEach((t) => t.stop());
+      return false;
+    }
     const track = stream.getVideoTracks()[0];
     if (!track) throw new Error('sem vídeo');
     track.contentHint = 'motion';
@@ -332,6 +377,7 @@ export class Broadcaster {
     window.api.setCapturing(true);
     window.api.logEvent('captura-iniciada', captureInfo(track, this.preset, this.maxBitrateKbps));
     void this.checkBlackFrames(track);
+    return true;
   }
 
   private stopCapture() {
@@ -400,8 +446,9 @@ export class Broadcaster {
     this.up = up;
     await pc.setLocalDescription(await pc.createOffer());
     await waitIce(pc);
-    const p = VIDEO_PRESETS[this.preset];
-    const answer = await window.api.relayConnect(pc.localDescription!.sdp, this.maxBitrateKbps, Math.max(this.maxBitrateKbps, p.maxBitrateKbps));
+    // O teto do SDP vale para a sessão inteira: vai o maior permitido, senão trocar para um preset
+    // mais alto no meio não subia a taxa. O limite de verdade é o encodings.maxBitrate (applyParams).
+    const answer = await window.api.relayConnect(pc.localDescription!.sdp, this.maxBitrateKbps, MAX_BITRATE_KBPS);
     if (this.up !== up) return;
     await pc.setRemoteDescription({ type: 'answer', sdp: answer });
     up.ready = true;
@@ -420,19 +467,16 @@ export class Broadcaster {
 
   /* ---------- configuração de vídeo ---------- */
 
-  async setPreset(preset: PresetId, maxBitrateKbps: number) {
+  async setPreset(preset: PresetId) {
     this.preset = preset;
-    this.maxBitrateKbps = maxBitrateKbps;
-    this.gov.setCeiling(maxBitrateKbps);
+    this.gov.setCeiling(this.maxBitrateKbps);
     this.dismiss('net-rate');
-    const p = VIDEO_PRESETS[preset];
     this.capMode = 'exato';
     this.capProbe = null;
-    if (this.videoTrack) {
-      await this.videoTrack
-        .applyConstraints({ width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: this.captureRate(), max: this.captureRate() } })
-        .catch(() => {});
-      window.api.logEvent('captura-mudou', captureInfo(this.videoTrack, preset, maxBitrateKbps));
+    const track = this.videoTrack;
+    if (track) {
+      await track.applyConstraints(this.videoConstraints()).catch(() => {});
+      window.api.logEvent('captura-mudou', captureInfo(track, preset, this.maxBitrateKbps));
     }
     await this.applyParams();
   }
@@ -441,9 +485,10 @@ export class Broadcaster {
     const up = this.up;
     if (!up?.ready) return;
     // Qualidade fixa (sem o navegador reduzir resolução/FPS); se não aceitar, tenta a próxima.
+    // A taxa é a do governador, que nunca passa da do preset (o teto dele é trocado junto com o preset).
     for (const degradation of this.degradations) {
       const params = up.video.getParameters();
-      applyEncodingTarget(params as any, { maxBitrateKbps: Math.min(this.maxBitrateKbps, this.gov.capKbps), maxFps: this.captureRate(), degradation });
+      applyEncodingTarget(params as any, { maxBitrateKbps: this.gov.capKbps, maxFps: this.captureRate(), degradation });
       try {
         await up.video.setParameters(params);
         if (this.degradations[0] !== degradation || !this.degradationLogged) {
@@ -499,10 +544,17 @@ export class Broadcaster {
 
   setGameOnly(on: boolean) {
     this.gameOnly = on;
-    if (!on && this.snap.away) void this.setAway(false);
+    if (on) {
+      // ligado no meio da transmissão: já esconde a área de trabalho (sem esperar o próximo alt-tab)
+      if (this.focusTitle !== null) this.onFocus(this.focusTitle);
+    } else {
+      clearTimeout(this.awayTimer);
+      if (this.snap.away) void this.setAway(false);
+    }
   }
 
   private onFocus(title: string) {
+    this.focusTitle = title;
     if (!this.gameOnly || !this.active) return;
     clearTimeout(this.awayTimer);
     if (GAME_TITLE_RE.test(title)) void this.setAway(false);
@@ -531,11 +583,22 @@ export class Broadcaster {
   }
 
   async resume() {
-    if (!this.snap.paused) return;
+    // um clique só: dois "Retomar" seguidos abriam duas capturas
+    if (!this.snap.paused || this.resuming) return;
+    this.resuming = true;
+    const token = this.startToken;
+    let ok: boolean;
     try {
-      await this.capture();
+      ok = await this.capture(token);
     } catch (e) {
-      this.notice({ id: 'capture', kind: 'danger', text: `Não foi possível retomar a captura: ${(e as Error).message}` });
+      if (token === this.startToken) this.notice({ id: 'capture', kind: 'danger', text: `Não foi possível retomar a captura: ${(e as Error).message}` });
+      return;
+    } finally {
+      this.resuming = false;
+    }
+    if (!ok) return; // encerrada enquanto a captura abria
+    if (token !== this.startToken || !this.active) {
+      this.stopCapture();
       return;
     }
     this.dismiss('track-ended');
@@ -610,7 +673,12 @@ export class Broadcaster {
         const res = await window.api.startAudio(slot, w.hwnd);
         if (!res.ok) throw new Error(res.error);
       }
-      if (this.slots.get(slot) !== info) return; // removida no meio
+      if (this.slots.get(slot) !== info) {
+        // removida no meio: fecha o que acabou de abrir (o dropSlot pode ter rodado antes disso)
+        this.releaseSlot(slot);
+        void window.api.stopAudio(slot);
+        return;
+      }
       info.state = 'on';
       this.publishSlots();
       await this.applyAudioTracks();
@@ -672,18 +740,13 @@ export class Broadcaster {
 
   private onSignal(m: ServerToHost) {
     if (m.type !== 'room-closed') return;
-    this.closeUpstream();
-    this.stopAllAudio();
-    this.stopCapture();
-    clearInterval(this.statsTimer);
+    this.teardown();
     this.set({ phase: 'idle', viewerUrl: null, paused: false, away: false, viewers: [], stats: null });
     if (m.reason === 'expired') this.notice({ id: 'expired', kind: 'info', text: 'A sessão expirou (limite de 6 horas).' });
   }
 
   private fail(message: string) {
-    this.closeUpstream();
-    this.stopAllAudio();
-    this.stopCapture();
+    this.teardown();
     void window.api.endSession();
     this.set({ phase: 'error', error: message, viewerUrl: null });
   }
@@ -711,10 +774,11 @@ export class Broadcaster {
       if (!s) return;
       up.lastSample = s;
       const hw = s.encoderImplementation ? isHardwareEncoder(s) : this.snap.hardwareEncoder;
-      if (s.encoderImplementation && s.encoderImplementation !== this.snap.encoderImplementation) {
+      if (s.encoderImplementation && s.encoderImplementation !== this.encoderName) {
+        this.encoderName = s.encoderImplementation;
         window.api.logEvent('codificador', { nome: s.encoderImplementation, hardware: hw });
       }
-      this.set({ stats: s, hardwareEncoder: hw, encoderImplementation: s.encoderImplementation ?? this.snap.encoderImplementation });
+      this.set({ stats: s, hardwareEncoder: hw });
       if (hw === false && !this.snap.paused && !this.snap.away) {
         this.notice({
           id: 'cpu-encoder',

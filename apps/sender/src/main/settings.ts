@@ -11,13 +11,11 @@ import {
 } from '@cs/protocol';
 import type { SecretsInput, Settings, SettingsView } from '../shared/api';
 
-interface Secrets {
-  namedToken: string;
-  turnCredential: string;
-  turnSecret: string;
-}
+/** Os segredos que o app guarda (criptografados pelo Windows). */
+export const SECRET_KEYS = ['namedToken', 'turnCredential', 'turnSecret'] as const;
+type Secrets = Record<(typeof SECRET_KEYS)[number], string>;
 
-export const DEFAULT_SETTINGS: Settings = {
+const DEFAULT_SETTINGS: Settings = {
   tunnelProvider: 'cloudflare-quick',
   namedHostname: '',
   stunUrls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'],
@@ -97,20 +95,18 @@ export function loadSecrets(): Secrets {
   return empty;
 }
 
-type BaseView = SettingsView;
-
-export function view(): BaseView {
+export function view(): SettingsView {
   const s = loadSettings();
   const sec = loadSecrets();
   return { ...s, hasNamedToken: !!sec.namedToken, hasTurnCredential: !!sec.turnCredential, hasTurnSecret: !!sec.turnSecret };
 }
 
-export function saveSettings(patch: Partial<Settings>, secrets?: SecretsInput): BaseView {
+export function saveSettings(patch: Partial<Settings>, secrets?: SecretsInput): SettingsView {
   cache = sanitize({ ...loadSettings(), ...patch });
   writeFileSync(file(), JSON.stringify(cache, null, 2));
   if (secrets && Object.values(secrets).some((v) => v !== undefined)) {
     const cur = { ...loadSecrets() };
-    for (const k of ['namedToken', 'turnCredential', 'turnSecret'] as const) {
+    for (const k of SECRET_KEYS) {
       if (secrets[k] !== undefined) cur[k] = secrets[k]!.trim();
     }
     if (!safeStorage.isEncryptionAvailable()) throw new Error('Criptografia do Windows indisponível para guardar segredos.');

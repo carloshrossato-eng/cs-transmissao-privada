@@ -49,7 +49,7 @@ export class AudioHub {
   }
 
   /** Prepara a faixa (antes de o helper começar a enviar). */
-  async open(slot: string): Promise<MediaStreamTrack> {
+  async open(slot: string): Promise<void> {
     this.close(slot);
     const ctx = await this.context();
     const node = new AudioWorkletNode(ctx, 'pcm-player', { numberOfInputs: 0, outputChannelCount: [2] });
@@ -66,9 +66,7 @@ export class AudioHub {
       this.waitingPorts.delete(slot);
       this.attach(slot, waiting);
     }
-    const t = dest.stream.getAudioTracks()[0]!;
-    t.contentHint = 'music';
-    return t;
+    dest.stream.getAudioTracks()[0]!.contentHint = 'music';
   }
 
   private attach(slot: string, port: MessagePort) {

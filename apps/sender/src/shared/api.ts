@@ -1,4 +1,4 @@
-import type { ControlMessage, IceServer, PresetId, ServerToHost } from '@cs/protocol';
+import type { ControlMessage, PresetId, ServerToHost } from '@cs/protocol';
 import type { TunnelProvider } from '@cs/tunnel';
 
 /** Tipos compartilhados entre main, preload e renderer. */
@@ -58,8 +58,6 @@ export interface SettingsView extends Settings {
 
 export interface SessionInfo {
   viewerUrl: string;
-  iceServers: IceServer[];
-  relayOnly: boolean;
   tunnelProvider: TunnelProvider;
   verified: boolean;
   maxViewers: number;
@@ -85,16 +83,17 @@ export interface RelayViewer {
   state: 'connecting' | 'live' | 'unstable' | 'reconnecting';
 }
 
-/**
- * Contadores acumulados do lado do app (captura → codificador), enviados ao processo
- * principal a cada 2 s para a linha "perf" do log. Separa "a captura entrega poucos quadros"
- * de "o codificador descarta quadros".
- */
+/** ~1×/s: perda, reenvio e RTT de cada espectador e a taxa que sai (para o controle de taxa). */
 export interface RelayLinks {
   sentKbps: number;
   links: Array<{ id: string; lossPct: number | null; retxPct?: number | null; rttMs: number | null; reports?: number; backlog?: boolean }>;
 }
 
+/**
+ * Contadores acumulados do lado do app (captura → codificador), enviados ao processo
+ * principal a cada 2 s para a linha "perf" do log. Separa "a captura entrega poucos quadros"
+ * de "o codificador descarta quadros".
+ */
 export interface EncoderCounters {
   /** Quadros entregues pela captura ao WebRTC (media-source.frames). */
   sourceFrames: number;

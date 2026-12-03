@@ -37,9 +37,6 @@ video {
   background: rgba(11, 13, 16, 0.82);
   padding: var(--sp-4);
 }
-.overlay[hidden] {
-  display: none;
-}
 .overlay-card {
   max-width: 420px;
   text-align: center;
@@ -183,20 +180,6 @@ video {
 .track-row.off {
   opacity: 0.5;
 }
-.toast {
-  position: absolute;
-  left: 50%;
-  bottom: 84px;
-  transform: translateX(-50%);
-  background: rgba(18, 21, 26, 0.95);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  padding: var(--sp-2) var(--sp-4);
-  font-size: var(--fs-sm);
-  box-shadow: var(--shadow);
-  max-width: calc(100vw - 32px);
-  text-align: center;
-}
 #viewers [data-icon] svg {
   width: 14px;
   height: 14px;
@@ -287,10 +270,6 @@ video {
 .tv .panel,
 .tv .unmute {
   display: none !important;
-}
-.tv,
-.tv body {
-  overflow: hidden;
 }
 .tv ::-webkit-scrollbar {
   display: none;

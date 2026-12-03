@@ -1,32 +1,5 @@
 /** Helpers WebRTC puros (testáveis sem navegador). */
 
-export interface CodecLike {
-  mimeType: string;
-  sdpFmtpLine?: string;
-  clockRate?: number;
-}
-
-/** Ordena codecs com H.264 primeiro (High/Main antes de Baseline), mantendo os demais como fallback. */
-export function sortCodecsH264First<T extends CodecLike>(codecs: T[]): T[] {
-  const rank = (c: T) => {
-    const mime = c.mimeType.toLowerCase();
-    if (mime === 'video/h264') {
-      const fmtp = c.sdpFmtpLine ?? '';
-      const packetization = /packetization-mode=1/.test(fmtp) ? 0 : 1;
-      return 0 + packetization;
-    }
-    if (mime === 'video/vp8') return 10;
-    if (mime === 'video/vp9') return 11;
-    if (mime === 'video/av1') return 12;
-    if (/rtx|red|ulpfec|flexfec/.test(mime)) return 50;
-    return 20;
-  };
-  return codecs
-    .map((c, i) => ({ c, i }))
-    .sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i)
-    .map((x) => x.c);
-}
-
 /** Relógio padrão do Windows: esperas curtas só acordam em múltiplos de 15,625 ms. */
 export const WIN_TIMER_TICK_MS = 1000 / 64;
 const TIMER_MARGIN_MS = 2.5;
@@ -38,10 +11,11 @@ const TIMER_MARGIN_MS = 2.5;
  *
  * Motivo (medido nos logs com o jogo aberto): com a janela do app coberta pelo jogo, o Windows
  * ignora o pedido de relógio fino e o intervalo de captura do Chromium é arredondado para cima
- * em múltiplos de 15,625 ms — 33,3 ms (30 FPS) vira 46,9 ms = 21,3 FPS, e 16,7 ms (60 FPS) vira
- * 31,25 ms = 32 FPS. Pedindo um intervalo que cabe com folga em N ticks, o pior caso fica em
- * 32 FPS (preset 30) e 64 FPS (preset 60); com relógio fino a captura sai no valor pedido e o
- * codificador descarta o excedente de forma espaçada.
+ * em múltiplos de 15,625 ms — 33,3 ms (30 FPS) vira 46,9 ms = 21,3 FPS, e 20 ms (50 FPS) vira
+ * 31,25 ms = 32 FPS. Pedindo um intervalo que cabe com folga em N ticks (preset 30 → pede 35,
+ * preset 50 → pede 77), o pior caso com o relógio grosso fica em 32 FPS e 64 FPS, nunca abaixo
+ * do preset. Se o relógio fino voltar, a captura passa do preset e o app volta a pedir o valor
+ * exato (ver checkCaptureRate no broadcaster).
  */
 export function captureFps(fps: number): number {
   const ticks = Math.max(1, Math.floor(1000 / fps / WIN_TIMER_TICK_MS));
@@ -97,7 +71,7 @@ export interface StatsSample {
   encoderImplementation?: string;
   powerEfficientEncoder?: boolean;
   qualityLimitationReason?: string;
-  /** Só no envio de áudio/recebimento. */
+  /** Contadores acumulados (a taxa sai da diferença para a amostra anterior). */
   bytes: number;
   packets: number;
 }

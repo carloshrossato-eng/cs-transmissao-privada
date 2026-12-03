@@ -1,18 +1,23 @@
 ﻿//! audio-helper — captura somente o áudio de um processo (e seus filhos) usando
-//! a API Process Loopback do WASAPI (Windows 10 2004+).
+//! a API Process Loopback do WASAPI (Windows 10 2004+): o jogo, o Discord ou outro programa.
+//! Também lista janelas/processos, observa a janela em primeiro plano (modo "Só o jogo") e
+//! marca os processos do próprio app para o Windows não atrasar o relógio deles.
 //!
 //! Uso:
 //!   audio-helper --list-windows        → JSON [{hwnd,pid,exe,title}] no stdout
 //!   audio-helper --list-processes      → JSON [{pid,ppid,exe}] no stdout (todos, por snapshot)
 //!   audio-helper --no-throttle <PID>…  → relógio fino/sem modo de eficiência nos processos do APP → JSON [{pid,ok}]
+//!   audio-helper --watch-foreground    → uma linha JSON {hwnd,pid,title} no stdout a cada troca da janela
+//!                                        em primeiro plano; encerra quando o stdin fecha
 //!   audio-helper --hwnd <HWND decimal> → PCM s16le 48 kHz estéreo no stdout
 //!   audio-helper --pid <PID>           → idem
 //!
-//! Eventos e erros vão para o stderr, um JSON por linha.
+//! Na captura, eventos e erros vão para o stderr, um JSON por linha.
 //! Encerra quando o stdin fecha, quando o processo-alvo termina ou quando o stdout quebra.
 //!
 //! Regras de segurança: NÃO abre handle no processo do jogo, NÃO lê memória e NÃO injeta nada.
 //! O PID é obtido com GetWindowThreadProcessId e a vida do processo é checada por snapshot (Toolhelp).
+//! O `--no-throttle` só abre handle (PROCESS_SET_INFORMATION) nos PIDs que o app passa: os dele mesmo.
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -154,7 +159,6 @@ fn process_exists(pid: u32) -> bool {
     }
 }
 
-/// Nome do executável de cada processo (snapshot do sistema, sem abrir handle).
 /// Todos os processos (pid, pid do pai, exe) por snapshot, sem abrir handle em nenhum.
 fn process_table() -> Vec<(u32, u32, String)> {
     let mut list = Vec::new();
@@ -177,6 +181,7 @@ fn process_table() -> Vec<(u32, u32, String)> {
     list
 }
 
+/// Nome do executável de cada processo (snapshot do sistema, sem abrir handle).
 fn process_names() -> std::collections::HashMap<u32, String> {
     let mut map = std::collections::HashMap::new();
     unsafe {
@@ -473,7 +478,9 @@ fn main() {
     } else if let Some(p) = arg("--pid") {
         p.parse::<u32>().unwrap_or(0)
     } else {
-        eprintln!("uso: audio-helper --list-windows | --hwnd <HWND> | --pid <PID>");
+        eprintln!(
+            "uso: audio-helper --list-windows | --list-processes | --no-throttle <PID>... | --watch-foreground | --hwnd <HWND> | --pid <PID>"
+        );
         std::process::exit(2);
     };
 

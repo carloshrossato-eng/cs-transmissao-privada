@@ -36,7 +36,6 @@
   --fs-md: 14px;
   --fs-lg: 16px;
   --fs-xl: 20px;
-  --fw-regular: 400;
   --fw-medium: 500;
   --fw-bold: 650;
 
@@ -145,10 +144,6 @@ body {
 .badge-live {
   background: var(--live-soft);
   color: var(--live);
-}
-.badge-ok {
-  background: var(--ok-soft);
-  color: var(--ok);
 }
 .badge-warn {
   background: var(--warn-soft);

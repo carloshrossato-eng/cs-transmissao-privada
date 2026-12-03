@@ -5,4 +5,5 @@ vendor/
 test-results/
 playwright-report/
 apps/audio-helper/target/
+scripts/bench/results/
 *.log

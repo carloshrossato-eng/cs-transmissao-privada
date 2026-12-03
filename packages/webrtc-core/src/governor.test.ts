@@ -172,6 +172,21 @@ describe('BitrateGovernor', () => {
     expect(g.update(1000, [ok('a'), tv], 8000)?.capKbps).toBe(6000);
   });
 
+  it('TV Box com fila cheia: a redução é por causa dela, não de quem só perde um pouco', () => {
+    // a: perda pequena (abaixo do que derruba a taxa); antes a culpa caía nele e, no piso,
+    // "não ajudou" devolvia a taxa cheia com a fila da TV ainda enchendo
+    const g = make(8000, ['a', 'tv']);
+    const a = { id: 'a', lossPct: 1.5, rttMs: 40 };
+    const tv = { id: 'tv', lossPct: null, rttMs: null, backlog: true };
+    const reasons: string[] = [];
+    for (let t = 0; t < 30_000; t += 1000) {
+      const d = g.update(t, [a, tv], g.capKbps);
+      if (d) reasons.push(d.reason);
+    }
+    expect(reasons).not.toContain('sem-efeito');
+    expect(g.capKbps).toBe(4000);
+  });
+
   it('perda logo depois de entrar não conta (primeiro relatório costuma vir torto)', () => {
     const g = new BitrateGovernor(10000);
     for (let t = 0; t < WARMUP_MS; t += 1000) expect(g.update(t, [lossy(80)], 10000)).toBeNull();

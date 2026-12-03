@@ -1,5 +1,5 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { readFile, writeFile, rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import https from 'node:https';
 import os from 'node:os';
 
@@ -30,9 +30,10 @@ export interface StartOptions {
   healthCheckMs?: number;
   /** Não espera a checagem de saúde: devolve o túnel assim que ele registra (ver whenVerified). */
   verifyInBackground?: boolean;
-  /** Arquivo onde o PID do cloudflared é gravado (para limpar órfãos após crash). */
-  pidFile?: string;
-  /** Chamado assim que o cloudflared é iniciado (para poder matá-lo se o app fechar no meio). */
+  /**
+   * Chamado assim que o cloudflared é iniciado (para poder matá-lo se o app fechar no meio; o app
+   * guarda os PIDs no próprio arquivo, lido por cleanupStaleTunnel na abertura seguinte).
+   */
   onSpawn?: (pid: number) => void;
   /** Chamado assim que a URL pública é conhecida (antes da checagem de saúde). */
   onUrl?: (url: string) => void;
@@ -90,7 +91,6 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
     throw new TunnelError('SPAWN_FAILED', `Não foi possível iniciar o cloudflared: ${(e as Error).message}`);
   }
   if (child.pid) opts.onSpawn?.(child.pid);
-  if (opts.pidFile && child.pid) await writeFile(opts.pidFile, String(child.pid)).catch(() => {});
 
   const downCbs: Array<(r: string) => void> = [];
   let stopping = false;
@@ -98,7 +98,6 @@ export async function startTunnel(cfg: TunnelConfig, localPort: number, opts: St
   const exitPromise = new Promise<void>((resolve) =>
     child.once('exit', (code) => {
       exited = true;
-      if (opts.pidFile) void rm(opts.pidFile, { force: true });
       if (!stopping) downCbs.forEach((cb) => cb(`cloudflared saiu (código ${code})`));
       resolve();
     }),
@@ -204,15 +203,7 @@ function staticTunnel(provider: TunnelProvider, publicUrl: string): Tunnel {
   return { provider, publicUrl, verified: true, whenVerified: Promise.resolve(true), onDown: () => {}, stop: async () => {} };
 }
 
-/**
- * Espera o /healthz responder pela URL pública.
- *
- * O endereço novo do Cloudflare leva alguns segundos para existir no DNS. Se o PC perguntar
- * ao DNS do sistema antes disso, o Windows E o roteador guardam a resposta "não existe" por
- * minutos, e a TV Box/celular na mesma rede herdam essa resposta (ficam em "Abrindo…").
- * Por isso a consulta vai direto ao DNS público da Cloudflare/Google (DNS over HTTPS) e o
- * teste conecta no IP obtido — o DNS do sistema só é usado se o DoH estiver bloqueado.
- */
+/** O que waitHealthy usa para consultar a rede (os testes trocam por versões falsas). */
 export interface HealthDeps {
   /** IPs do host via DoH: [] se ainda não existe, 'unavailable' se o DoH não responde. */
   resolve(host: string): Promise<string[] | 'unavailable'>;
@@ -222,6 +213,15 @@ export interface HealthDeps {
   get(url: URL): Promise<number>;
 }
 
+/**
+ * Espera o /healthz responder pela URL pública.
+ *
+ * O endereço novo do Cloudflare leva alguns segundos para existir no DNS. Se o PC perguntar
+ * ao DNS do sistema antes disso, o Windows E o roteador guardam a resposta "não existe" por
+ * minutos, e a TV Box/celular na mesma rede herdam essa resposta (ficam em "Abrindo…").
+ * Por isso a consulta vai direto ao DNS público da Cloudflare/Google (DNS over HTTPS) e o
+ * teste conecta no IP obtido — o DNS do sistema só é usado se o DoH estiver bloqueado.
+ */
 export async function waitHealthy(url: string, maxMs: number, aborted: () => boolean = () => false, deps: HealthDeps = defaultHealthDeps): Promise<boolean> {
   if (maxMs <= 0) return false;
   const deadline = Date.now() + maxMs;

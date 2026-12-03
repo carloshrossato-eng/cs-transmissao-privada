@@ -8,49 +8,22 @@ import {
   isHardwareEncoder,
   normalizeH264AnswerLevels,
   sampleVideoStats,
-  sortCodecsH264First,
 } from './index';
-
-describe('sortCodecsH264First', () => {
-  it('coloca H.264 (packetization-mode=1) primeiro', () => {
-    const codecs = [
-      { mimeType: 'video/VP8' },
-      { mimeType: 'video/rtx' },
-      { mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=0' },
-      { mimeType: 'video/AV1' },
-      { mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1;profile-level-id=42e01f' },
-    ];
-    expect(sortCodecsH264First(codecs).map((c) => `${c.mimeType}|${c.sdpFmtpLine ?? ''}`)).toEqual([
-      'video/H264|packetization-mode=1;profile-level-id=42e01f',
-      'video/H264|packetization-mode=0',
-      'video/VP8|',
-      'video/AV1|',
-      'video/rtx|',
-    ]);
-  });
-});
 
 describe('captureFps', () => {
   /** FPS que sai com o relógio grosso do Windows: acorda no primeiro tick depois do prazo (+1 ms de atraso). */
   const coarse = (reqFps: number) => 1000 / (Math.ceil((1000 / reqFps + 1) / WIN_TIMER_TICK_MS) * WIN_TIMER_TICK_MS);
 
-  it('reproduz o que os logs mostraram sem folga (30 → 21,3 e 60 → 32)', () => {
+  it('reproduz o que os logs mostraram sem folga (30 → 21,3 e 50 → 32)', () => {
     expect(coarse(30)).toBeCloseTo(21.33, 1);
-    expect(coarse(60)).toBeCloseTo(32, 1);
-  });
-
-  it('com a folga, o pior caso fica em 32 (preset 30) e 64 (preset 60)', () => {
-    expect(captureFps(30)).toBeGreaterThan(30);
-    expect(captureFps(30)).toBeLessThanOrEqual(36);
-    expect(captureFps(60)).toBeGreaterThan(60);
-    expect(captureFps(60)).toBeLessThanOrEqual(80);
-    expect(coarse(captureFps(30))).toBeCloseTo(32, 1);
-    expect(coarse(captureFps(60))).toBeCloseTo(64, 1);
-  });
-
-  it('preset 50: sem folga o relógio grosso daria 32; com folga, 64 (nunca abaixo do preset)', () => {
     expect(coarse(50)).toBeCloseTo(32, 1);
-    expect(coarse(captureFps(50))).toBeGreaterThanOrEqual(50);
+  });
+
+  it('com a folga (30 → 35, 50 → 77), o pior caso fica em 32 e 64: nunca abaixo do preset', () => {
+    expect(captureFps(30)).toBe(35);
+    expect(captureFps(50)).toBe(77);
+    expect(coarse(captureFps(30))).toBeCloseTo(32, 1);
+    expect(coarse(captureFps(50))).toBeCloseTo(64, 1);
   });
 });
 

@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import path from 'node:path';
-import os from 'node:os';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { startTunnel, getLanIp, waitHealthy, TunnelError, type Tunnel } from './index';
 
@@ -25,19 +23,18 @@ function isAlive(pid: number) {
 }
 
 describe('túnel cloudflare-quick (cloudflared falso)', () => {
-  it('extrai a URL pública e grava/remove o PID', async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'tun-'));
-    const pidFile = path.join(dir, 'cf.pid');
-    t = await startTunnel(cfg, 1234, { healthCheckMs: 0, pidFile });
+  it('extrai a URL pública, avisa o PID ao iniciar e mata o processo ao parar', async () => {
+    let pid = 0;
+    t = await startTunnel(cfg, 1234, { healthCheckMs: 0, onSpawn: (p) => (pid = p) });
     expect(t.publicUrl).toBe('https://fake-tunnel-abc.trycloudflare.com');
     expect(t.verified).toBe(false);
-    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(pid).toBeGreaterThan(0);
+    expect(pid).toBe(t.pid);
     expect(isAlive(pid)).toBe(true);
     await t.stop();
     t = null;
     await new Promise((r) => setTimeout(r, 200));
     expect(isAlive(pid)).toBe(false);
-    expect(existsSync(pidFile)).toBe(false);
   });
 
   it('avisa a URL antes da checagem de saúde e expõe o PID', async () => {
