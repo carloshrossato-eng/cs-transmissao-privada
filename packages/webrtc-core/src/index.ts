@@ -27,6 +27,26 @@ export function sortCodecsH264First<T extends CodecLike>(codecs: T[]): T[] {
     .map((x) => x.c);
 }
 
+/** Relógio padrão do Windows: esperas curtas só acordam em múltiplos de 15,625 ms. */
+export const WIN_TIMER_TICK_MS = 1000 / 64;
+const TIMER_MARGIN_MS = 2.5;
+
+/**
+ * FPS a pedir para a captura de tela, um pouco acima do preset (o codificador limita a saída
+ * em `fps` com maxFramerate).
+ *
+ * Motivo (medido nos logs com o jogo aberto): com a janela do app coberta pelo jogo, o Windows
+ * ignora o pedido de relógio fino e o intervalo de captura do Chromium é arredondado para cima
+ * em múltiplos de 15,625 ms — 33,3 ms (30 FPS) vira 46,9 ms = 21,3 FPS, e 16,7 ms (60 FPS) vira
+ * 31,25 ms = 32 FPS. Pedindo um intervalo que cabe com folga em N ticks, o pior caso fica em
+ * 32 FPS (preset 30) e 64 FPS (preset 60); com relógio fino a captura sai no valor pedido e o
+ * codificador descarta o excedente de forma espaçada.
+ */
+export function captureFps(fps: number): number {
+  const ticks = Math.max(1, Math.floor(1000 / fps / WIN_TIMER_TICK_MS));
+  return Math.ceil(1000 / (ticks * WIN_TIMER_TICK_MS - TIMER_MARGIN_MS));
+}
+
 export interface EncodingTarget {
   maxBitrateKbps: number;
   maxFps: number;

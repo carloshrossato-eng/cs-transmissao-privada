@@ -1,5 +1,5 @@
 import { MAX_AUDIO_TRACKS, MIN_BITRATE_KBPS, VIDEO_PRESETS, type ControlMessage, type PresetId, type ServerToHost } from '@cs/protocol';
-import { applyEncodingTarget, BitrateGovernor, DEGRADATION_FALLBACKS, isHardwareEncoder, sampleVideoStats, type Degradation, type StatsSample } from '@cs/webrtc-core';
+import { applyEncodingTarget, BitrateGovernor, captureFps, DEGRADATION_FALLBACKS, isHardwareEncoder, sampleVideoStats, type Degradation, type StatsSample } from '@cs/webrtc-core';
 import type { EncoderCounters, RelayLinks, RelayViewer } from '../shared/api';
 import { AudioHub } from './game-audio';
 
@@ -96,6 +96,16 @@ export class Broadcaster {
   private mics = new Map<string, MediaStreamTrack>();
   private slots = new Map<string, AudioSlotInfo>();
   private wantedAudio: AudioChoice[] = [];
+  private wantedKey = '';
+  /**
+   * Programas que falharam ou fecharam nesta sessão: não são tentados de novo sozinhos
+   * (antes, cada redesenho da tela tentava outra vez — centenas de vezes por segundo).
+   * Saem daqui quando deixam de ser escolhidos (desligar e religar a chave tenta de novo);
+   * o jogo/Discord reaberto tem outro processo, então entra normalmente.
+   */
+  private deadAudio = new Set<string>();
+  /** O repetidor já existe: antes disso o áudio não tem para onde ir. */
+  private audioReady = false;
   private audioBusy = Promise.resolve();
   /** Preferências de degradação a tentar (a primeira que o navegador aceitar fica). */
   private degradations: Degradation[] = [...DEGRADATION_FALLBACKS];
@@ -134,7 +144,7 @@ export class Broadcaster {
         if (!s) return;
         if (ev.event === 'process-exited') {
           this.notice({ id: `audio-exit-${ev.slot}`, kind: 'warn', text: `“${s.name}” foi fechado; o áudio dele parou.` });
-          this.wantedAudio = this.wantedAudio.filter((w) => w.hwnd !== s.hwnd);
+          this.deadAudio.add(s.hwnd);
           void this.dropSlot(ev.slot);
         } else if (ev.event === 'stopped' && s.state === 'on') {
           void this.dropSlot(ev.slot);
@@ -224,11 +234,14 @@ export class Broadcaster {
       this.notice({ id: 'tunnel-verify', kind: 'info', text: 'Link criado. Ele pode levar alguns segundos para abrir pela primeira vez (este aviso some quando estiver pronto).' });
     }
     this.startStats();
+    this.audioReady = true;
     void this.syncAudio();
   }
 
   async stop() {
     this.startToken++;
+    this.audioReady = false;
+    this.deadAudio.clear();
     this.closeUpstream();
     this.stopAllAudio();
     this.stopCapture();
@@ -248,7 +261,7 @@ export class Broadcaster {
   private async capture() {
     const p = VIDEO_PRESETS[this.preset];
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: p.fps, max: p.fps } },
+      video: { width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: captureFps(p.fps), max: captureFps(p.fps) } },
       audio: false,
     });
     const track = stream.getVideoTracks()[0];
@@ -356,7 +369,7 @@ export class Broadcaster {
     const p = VIDEO_PRESETS[preset];
     if (this.videoTrack) {
       await this.videoTrack
-        .applyConstraints({ width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: p.fps, max: p.fps } })
+        .applyConstraints({ width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: captureFps(p.fps), max: captureFps(p.fps) } })
         .catch(() => {});
       window.api.logEvent('captura-mudou', captureInfo(this.videoTrack, preset, maxBitrateKbps));
     }
@@ -401,6 +414,7 @@ export class Broadcaster {
       kbps: d.capKbps,
       motivo: d.reason,
       perdaPct: Math.round(d.lossPct * 10) / 10,
+      reenvioPct: Math.round(d.retxPct * 10) / 10,
       filaMs: d.queueMs,
       enviandoKbps: s.sentKbps,
     });
@@ -475,16 +489,22 @@ export class Broadcaster {
 
   /** Define quais programas mandam áudio (até 4). Cada um vira uma faixa separada. */
   setAudioSelection(choices: AudioChoice[]) {
-    this.wantedAudio = choices.slice(0, MAX_AUDIO_TRACKS);
-    if (this.active) void this.syncAudio();
+    const list = choices.slice(0, MAX_AUDIO_TRACKS);
+    const key = list.map((c) => `${c.hwnd}|${c.name}`).join('\n');
+    if (key === this.wantedKey) return; // mesma escolha: nada a fazer (a tela redesenha muito)
+    this.wantedKey = key;
+    this.wantedAudio = list;
+    for (const id of [...this.deadAudio]) if (!list.some((c) => c.hwnd === id)) this.deadAudio.delete(id);
+    if (this.audioReady) void this.syncAudio();
   }
 
   private syncAudio(): Promise<void> {
     this.audioBusy = this.audioBusy.then(async () => {
-      if (!this.active) return;
-      const wanted = new Map(this.wantedAudio.map((w) => [w.hwnd, w]));
+      if (!this.active || !this.audioReady) return;
+      const live = this.wantedAudio.filter((w) => !this.deadAudio.has(w.hwnd));
+      const wanted = new Map(live.map((w) => [w.hwnd, w]));
       for (const s of [...this.slots.values()]) if (!wanted.has(s.hwnd)) await this.dropSlot(s.slot);
-      for (const w of this.wantedAudio) {
+      for (const w of live) {
         if ([...this.slots.values()].some((s) => s.hwnd === w.hwnd)) continue;
         const slot = SLOTS.find((k) => !this.slots.has(k));
         if (!slot) break;
@@ -537,7 +557,7 @@ export class Broadcaster {
       this.releaseSlot(slot);
       await window.api.stopAudio(slot);
       if (this.slots.get(slot) === info) this.slots.delete(slot);
-      this.wantedAudio = this.wantedAudio.filter((x) => x.hwnd !== w.hwnd);
+      this.deadAudio.add(w.hwnd); // não tenta de novo sozinho (ver deadAudio)
       this.publishSlots();
       this.notice({ id: `audio-${slot}`, kind: 'danger', text: `Áudio de “${w.name}”: ${(e as Error).message}` });
     }

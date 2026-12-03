@@ -92,7 +92,7 @@ export interface RelayViewer {
  */
 export interface RelayLinks {
   sentKbps: number;
-  links: Array<{ id: string; lossPct: number | null; rttMs: number | null; backlog?: boolean }>;
+  links: Array<{ id: string; lossPct: number | null; retxPct?: number | null; rttMs: number | null; reports?: number; backlog?: boolean }>;
 }
 
 export interface EncoderCounters {

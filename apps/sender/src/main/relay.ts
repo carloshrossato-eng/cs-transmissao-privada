@@ -92,7 +92,9 @@ interface Viewer {
   state: ViewerStatus['state'];
   retries: number;
   /** Contadores do relatório anterior (para calcular a diferença). */
-  perfPrev?: { bytes: number; nacks: number; plis: number; rtx: number };
+  perfPrev?: { bytes: number; nacks: number; plis: number; rtx: number; sent: number; lost: number };
+  /** Contadores da leitura anterior do controle de taxa (perda no intervalo). */
+  linkPrev?: { sent: number; lost: number; rtx: number };
 }
 
 const KEYFRAME_MIN_INTERVAL_MS = 1000;
@@ -433,14 +435,23 @@ export class Relay {
       } catch {
         /* espectador saindo */
       }
-      const cur = { bytes: out?.bytesSent ?? 0, nacks: out?.nackCount ?? 0, plis: out?.pliCount ?? 0, rtx: out?.retransmittedPacketsSent ?? 0 };
-      const prev = v.perfPrev ?? { bytes: 0, nacks: 0, plis: 0, rtx: 0 };
+      const cur = {
+        bytes: out?.bytesSent ?? 0,
+        nacks: out?.nackCount ?? 0,
+        plis: out?.pliCount ?? 0,
+        rtx: out?.retransmittedPacketsSent ?? 0,
+        sent: out?.packetsSent ?? 0,
+        lost: rem?.packetsLost ?? 0,
+      };
+      const prev = v.perfPrev ?? { bytes: 0, nacks: 0, plis: 0, rtx: 0, sent: 0, lost: 0 };
+      const dSent = cur.sent - prev.sent;
       v.perfPrev = cur;
       viewers.push({
         ...base,
         via: 'rtp',
         kbps: Math.round(((cur.bytes - prev.bytes) * 8) / dt / 1000),
-        perdaPct: typeof rem?.fractionLost === 'number' ? round1(rem.fractionLost * 100) : null,
+        // perda nos 10 s (perdidos ÷ enviados), não a do último relatório (oscila à toa)
+        perdaPct: typeof rem?.packetsLost === 'number' && dSent > 0 ? round1(Math.min(100, Math.max(0, ((cur.lost - prev.lost) / dSent) * 100))) : null,
         rttMs: typeof rem?.roundTripTime === 'number' ? Math.round(rem.roundTripTime * 1000) : null,
         nacks: cur.nacks - prev.nacks,
         reenvios: cur.rtx - prev.rtx,
@@ -470,13 +481,13 @@ export class Relay {
    * Perda e RTT do último relatório RTCP de cada espectador, e quanto o codificador está
    * mandando agora. Chamado ~1×/s; o app decide a taxa (BitrateGovernor).
    */
-  async linkStats(): Promise<{ sentKbps: number; links: Array<{ id: string; lossPct: number | null; rttMs: number | null; backlog?: boolean }> }> {
+  async linkStats(): Promise<{ sentKbps: number; links: Array<{ id: string; lossPct: number | null; retxPct?: number | null; rttMs: number | null; reports?: number; backlog?: boolean }> }> {
     const now = Date.now();
     const dt = Math.max(0.001, (now - this.linkAt) / 1000);
     const sentKbps = Math.round((this.linkBytes * 8) / dt / 1000);
     this.linkBytes = 0;
     this.linkAt = now;
-    const links: Array<{ id: string; lossPct: number | null; rttMs: number | null; backlog?: boolean }> = [];
+    const links: Array<{ id: string; lossPct: number | null; retxPct?: number | null; rttMs: number | null; reports?: number; backlog?: boolean }> = [];
     for (const v of this.viewers.values()) {
       if (v.state !== 'live' && v.state !== 'unstable') continue;
       if (v.mse) {
@@ -485,11 +496,37 @@ export class Relay {
       }
       try {
         let rem: any;
-        for (const s of (await v.video.sender.getStats()).values()) if (s.type === 'remote-inbound-rtp') rem = s;
+        let out: any;
+        for (const s of (await v.video.sender.getStats()).values()) {
+          if (s.type === 'remote-inbound-rtp') rem = s;
+          else if (s.type === 'outbound-rtp') out = s;
+        }
+        // Perda no intervalo inteiro desde a última leitura, e não a "fractionLost" do último
+        // relatório: o navegador manda vários relatórios por segundo, cada um sobre poucos
+        // pacotes, e o último sozinho oscila entre 0% e 80% à toa. Dois sinais, separados
+        // (o controle de taxa trata cada um de um jeito):
+        //  - perdidos de vez ÷ enviados: o que nem o reenvio salvou (vira travada na tela);
+        //  - reenviados ÷ enviados: quanto se perdeu no caminho (cada perda pedida é reenviada).
+        let lossPct: number | null = null;
+        let retxPct: number | null = null;
+        if (typeof out?.packetsSent === 'number') {
+          const cur = { sent: out.packetsSent, lost: typeof rem?.packetsLost === 'number' ? rem.packetsLost : 0, rtx: out.retransmittedPacketsSent ?? 0 };
+          const prev = v.linkPrev;
+          v.linkPrev = cur;
+          const dSent = prev ? cur.sent - prev.sent : 0;
+          if (prev && dSent > 0) {
+            const share = (d: number) => Math.min(100, Math.max(0, (d / dSent) * 100));
+            lossPct = share(cur.lost - prev.lost);
+            retxPct = share(cur.rtx - prev.rtx);
+          }
+        }
         links.push({
           id: v.id,
-          lossPct: typeof rem?.fractionLost === 'number' ? rem.fractionLost * 100 : null,
+          lossPct,
+          retxPct,
           rttMs: typeof rem?.roundTripTime === 'number' ? rem.roundTripTime * 1000 : null,
+          // contador de relatórios: igual ao da leitura anterior = nada novo chegou (LinkSample.reports)
+          reports: typeof rem?.roundTripTimeMeasurements === 'number' ? rem.roundTripTimeMeasurements : 0,
         });
       } catch {
         /* espectador saindo */

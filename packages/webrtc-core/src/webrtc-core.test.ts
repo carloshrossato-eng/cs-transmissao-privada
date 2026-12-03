@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyEncodingTarget,
+  captureFps,
   connectionKind,
+  WIN_TIMER_TICK_MS,
   formatQuality,
   isHardwareEncoder,
   normalizeH264AnswerLevels,
@@ -25,6 +27,25 @@ describe('sortCodecsH264First', () => {
       'video/AV1|',
       'video/rtx|',
     ]);
+  });
+});
+
+describe('captureFps', () => {
+  /** FPS que sai com o relógio grosso do Windows: acorda no primeiro tick depois do prazo (+1 ms de atraso). */
+  const coarse = (reqFps: number) => 1000 / (Math.ceil((1000 / reqFps + 1) / WIN_TIMER_TICK_MS) * WIN_TIMER_TICK_MS);
+
+  it('reproduz o que os logs mostraram sem folga (30 → 21,3 e 60 → 32)', () => {
+    expect(coarse(30)).toBeCloseTo(21.33, 1);
+    expect(coarse(60)).toBeCloseTo(32, 1);
+  });
+
+  it('com a folga, o pior caso fica em 32 (preset 30) e 64 (preset 60)', () => {
+    expect(captureFps(30)).toBeGreaterThan(30);
+    expect(captureFps(30)).toBeLessThanOrEqual(36);
+    expect(captureFps(60)).toBeGreaterThan(60);
+    expect(captureFps(60)).toBeLessThanOrEqual(80);
+    expect(coarse(captureFps(30))).toBeCloseTo(32, 1);
+    expect(coarse(captureFps(60))).toBeCloseTo(64, 1);
   });
 });
 

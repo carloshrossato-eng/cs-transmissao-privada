@@ -6,17 +6,30 @@
  * trava. Aqui a TAXA é reduzida (resolução e FPS nunca mudam) e volta aos poucos quando a
  * rede melhora. Sinais, por espectador, vindos dos relatórios RTCP do navegador dele:
  *
- * - perda de pacotes (%);
- * - fila: quanto o RTT subiu acima do menor RTT visto no último minuto (modem enchendo).
+ * - fila: quanto o RTT subiu acima do menor RTT visto no último minuto (modem enchendo) —
+ *   o sinal de que a taxa passou do que a rede aguenta;
+ * - perda que o reenvio NÃO salvou (vira travada na tela);
+ * - reenvios: perda no caminho que o reenvio cobriu. Wi-Fi perde um pouco o tempo todo sem
+ *   estar cheio, e baixar a taxa não muda isso (medido em partida: 5–10% reenviados com fila
+ *   de 2–9 ms, e a perda voltava igual em 8 Mbps). Só conta quando é muita.
  *
  * Puro (sem relógio próprio nem WebRTC) para ser testado.
  */
 
 export interface LinkSample {
   id: string;
-  /** Perda no último relatório do espectador (%), ou null se ainda não houve relatório. */
+  /** Perda que nem o reenvio salvou no intervalo (%), ou null se ainda não há dado. */
   lossPct: number | null;
+  /** Pacotes reenviados ÷ enviados no intervalo (%): perda no caminho já coberta. */
+  retxPct?: number | null;
   rttMs: number | null;
+  /**
+   * Quantos relatórios RTCP desse espectador já chegaram (contador). Se não mudou desde a
+   * última leitura, perda/RTT são os do relatório velho e não contam de novo — antes, um
+   * celular que parou de responder repetia a mesma "perda de 80%" a cada segundo e a taxa
+   * despencava por causa de um único relatório.
+   */
+  reports?: number;
   /** Espectador pelo DataChannel (TV Box) com a fila de envio enchendo. */
   backlog?: boolean;
 }
@@ -25,18 +38,24 @@ export interface GovernorDecision {
   capKbps: number;
   reason: 'perda' | 'fila' | 'recuperando';
   lossPct: number;
+  retxPct: number;
   queueMs: number;
 }
 
-/** Perda a partir da qual a taxa cai (perda pequena e esporádica o reenvio já cobre). */
-export const LOSS_CONGESTED_PCT = 5;
-/** Perda abaixo da qual a rede conta como limpa. */
-export const LOSS_CLEAN_PCT = 1.5;
+/** Perda não recuperada a partir da qual a taxa cai (já aparece na tela). */
+export const LOSS_CONGESTED_PCT = 3;
+/** Perda não recuperada abaixo da qual a rede conta como limpa. */
+export const LOSS_CLEAN_PCT = 1;
+/** Reenvios a partir dos quais a taxa cai mesmo com o reenvio dando conta (rede muito ruim). */
+export const RETX_CONGESTED_PCT = 20;
+/** Reenvios acima disso seguram a taxa onde está (não sobe). */
+export const RETX_CLEAN_PCT = 10;
 /** Fila (RTT acima do mínimo) que já gera travadinha com a folga de 150 ms do espectador. */
 export const QUEUE_CONGESTED_MS = 150;
 export const QUEUE_CLEAN_MS = 60;
 /** Leituras ruins seguidas (~1/s) antes de reduzir. */
 const CONGESTED_STRIKES = 2;
+const STRIKE_GAP_MS = 3000;
 const DOWN_FACTOR = 0.75;
 const DOWN_SPACING_MS = 2000;
 /** Rede limpa por esse tempo antes de começar a subir; depois sobe um degrau a cada UP_STEP_MS. */
@@ -44,6 +63,12 @@ const CLEAN_BEFORE_UP_MS = 10_000;
 const UP_STEP_MS = 3000;
 const UP_FACTOR = 1.1;
 const RTT_WINDOW_MS = 60_000;
+/**
+ * Primeiros segundos de um espectador não contam: o primeiro relatório depois de entrar
+ * costuma vir com perda alta que não é da rede (visto nos logs: 80% logo após entrar,
+ * com quase nenhum pedido de reenvio).
+ */
+export const WARMUP_MS = 5000;
 
 export class BitrateGovernor {
   private ceiling: number;
@@ -53,6 +78,8 @@ export class BitrateGovernor {
   private cleanSince: number | null = null;
   private strikes = 0;
   private rtts = new Map<string, Array<{ t: number; v: number }>>();
+  private seen = new Map<string, { since: number; reports?: number }>();
+  private lastFresh = -Infinity;
 
   constructor(
     ceilingKbps: number,
@@ -99,17 +126,33 @@ export class BitrateGovernor {
   update(now: number, links: LinkSample[], sentKbps: number): GovernorDecision | null {
     const ids = new Set(links.map((l) => l.id));
     for (const id of [...this.rtts.keys()]) if (!ids.has(id)) this.rtts.delete(id);
+    for (const id of [...this.seen.keys()]) if (!ids.has(id)) this.seen.delete(id);
 
     let loss = 0;
+    let retx = 0;
     let queue = 0;
     let backlog = false;
+    let fresh = 0;
     for (const l of links) {
-      if (l.lossPct !== null && Number.isFinite(l.lossPct)) loss = Math.max(loss, l.lossPct);
-      queue = Math.max(queue, this.queueOf(now, l.id, l.rttMs));
       backlog ||= !!l.backlog;
+      const s = this.seen.get(l.id) ?? { since: now };
+      this.seen.set(l.id, s);
+      const stale = l.reports !== undefined && l.reports === s.reports;
+      s.reports = l.reports;
+      if (stale || now - s.since < WARMUP_MS) continue;
+      fresh++;
+      if (l.lossPct !== null && Number.isFinite(l.lossPct)) loss = Math.max(loss, l.lossPct);
+      if (l.retxPct != null && Number.isFinite(l.retxPct)) retx = Math.max(retx, l.retxPct);
+      queue = Math.max(queue, this.queueOf(now, l.id, l.rttMs));
     }
+    // nenhum relatório novo nesta leitura: nada a concluir (nem piorou, nem melhorou)
+    if (!fresh && !backlog) return null;
+    // leituras ruins só contam como "seguidas" se vierem próximas (relatórios a cada ~1 s)
+    if (now - this.lastFresh > STRIKE_GAP_MS) this.strikes = 0;
+    this.lastFresh = now;
 
-    const congested = loss >= LOSS_CONGESTED_PCT || queue >= QUEUE_CONGESTED_MS || backlog;
+    const lossy = loss >= LOSS_CONGESTED_PCT || retx >= RETX_CONGESTED_PCT || backlog;
+    const congested = lossy || queue >= QUEUE_CONGESTED_MS;
     // uma leitura ruim isolada (Wi-Fi, um relatório atrasado) não basta: precisa repetir
     this.strikes = congested ? this.strikes + 1 : 0;
     if (congested) {
@@ -120,10 +163,10 @@ export class BitrateGovernor {
       this.lastDown = now;
       if (next >= this.cap) return null;
       this.cap = next;
-      return { capKbps: next, reason: loss >= LOSS_CONGESTED_PCT || backlog ? 'perda' : 'fila', lossPct: loss, queueMs: Math.round(queue) };
+      return { capKbps: next, reason: lossy ? 'perda' : 'fila', lossPct: loss, retxPct: retx, queueMs: Math.round(queue) };
     }
 
-    const clean = loss < LOSS_CLEAN_PCT && queue < QUEUE_CLEAN_MS;
+    const clean = loss < LOSS_CLEAN_PCT && retx < RETX_CLEAN_PCT && queue < QUEUE_CLEAN_MS;
     if (!clean) {
       this.cleanSince = null; // zona cinzenta: segura onde está
       return null;
@@ -133,6 +176,6 @@ export class BitrateGovernor {
     this.lastUp = now;
     const next = Math.min(this.ceiling, Math.round(this.cap * UP_FACTOR + 100));
     this.cap = next;
-    return { capKbps: next, reason: 'recuperando', lossPct: loss, queueMs: Math.round(queue) };
+    return { capKbps: next, reason: 'recuperando', lossPct: loss, retxPct: retx, queueMs: Math.round(queue) };
   }
 }
