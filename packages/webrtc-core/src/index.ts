@@ -30,8 +30,15 @@ export function sortCodecsH264First<T extends CodecLike>(codecs: T[]): T[] {
 export interface EncodingTarget {
   maxBitrateKbps: number;
   maxFps: number;
-  degradation?: 'balanced' | 'maintain-framerate' | 'maintain-resolution';
+  degradation?: Degradation;
 }
+
+/**
+ * 'maintain-framerate-and-resolution': o navegador NÃO reduz resolução nem FPS por conta própria
+ * (Chromium 127+). As outras ficam como alternativa para navegadores que não aceitam essa.
+ */
+export type Degradation = 'maintain-framerate-and-resolution' | 'balanced' | 'maintain-framerate' | 'maintain-resolution';
+export const DEGRADATION_FALLBACKS: Degradation[] = ['maintain-framerate-and-resolution', 'maintain-framerate', 'balanced'];
 
 /** Aplica limites de bitrate/FPS em RTCRtpSendParameters (objeto mutável). */
 export function applyEncodingTarget<P extends { encodings: Array<Record<string, unknown>>; degradationPreference?: string }>(
@@ -46,9 +53,10 @@ export function applyEncodingTarget<P extends { encodings: Array<Record<string, 
     enc.priority = 'high';
     enc.networkPriority = 'high';
   }
-  // 'balanced': se a rede apertar, reduz um pouco a resolução E o FPS, em vez de derrubar
-  // só o FPS (o que deixava a imagem "travando" em jogo rápido).
-  params.degradationPreference = target.degradation ?? 'balanced';
+  // Qualidade fixa: o envio vai por loopback até o repetidor, então a "rede" que o navegador vê
+  // não é a do espectador; deixar ele adaptar só fazia a resolução/FPS oscilarem à toa
+  // (o quality scaler do H.264 derrubava a resolução em cena rápida e forçava quadro-chave).
+  params.degradationPreference = target.degradation ?? DEGRADATION_FALLBACKS[0];
   return params;
 }
 
@@ -196,3 +204,4 @@ export function normalizeH264AnswerLevels(sdp: string, baseline = '42001f', cons
   });
 }
 export * from './h264';
+export * from './governor';

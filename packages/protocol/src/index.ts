@@ -156,13 +156,17 @@ export function parseMessage<T>(schema: z.ZodType<T>, raw: unknown): T | null {
 
 /** Presets de vídeo. Bitrates em kbps. */
 export const VIDEO_PRESETS = {
-  // CS tem muito movimento: taxas um pouco mais altas evitam blocos e "borrão" nas viradas.
-  '1080p30': { label: '1080p · 30 FPS', width: 1920, height: 1080, fps: 30, bitrateKbps: 8000, maxBitrateKbps: 10000 },
-  '1080p60': { label: '1080p · 60 FPS', width: 1920, height: 1080, fps: 60, bitrateKbps: 12000, maxBitrateKbps: 12000 },
-  '720p30': { label: '720p · 30 FPS', width: 1280, height: 720, fps: 30, bitrateKbps: 4000, maxBitrateKbps: 6000 },
-  '720p60': { label: '720p · 60 FPS', width: 1280, height: 720, fps: 60, bitrateKbps: 6000, maxBitrateKbps: 8000 },
+  // O codificador da placa usa H.264 Baseline (sem CABAC: ~15% menos eficiente que o High) e o CS
+  // tem muito movimento. Taxas pensadas em ~0,15 bit/pixel/quadro a 30 FPS e ~0,13 a 60 FPS, para
+  // não aparecer bloco nem "borrão" nas viradas. Em cena parada o codificador gasta bem menos.
+  // Se a internet de quem envia (ou de quem assiste) não der conta, o repetidor baixa só a taxa
+  // (ver BitrateGovernor), sem mexer na resolução nem no FPS.
+  '1080p30': { label: '1080p · 30 FPS', width: 1920, height: 1080, fps: 30, bitrateKbps: 10000, maxBitrateKbps: 10000 },
+  '1080p60': { label: '1080p · 60 FPS', width: 1920, height: 1080, fps: 60, bitrateKbps: 16000, maxBitrateKbps: 16000 },
+  '720p30': { label: '720p · 30 FPS', width: 1280, height: 720, fps: 30, bitrateKbps: 5000, maxBitrateKbps: 5000 },
+  '720p60': { label: '720p · 60 FPS', width: 1280, height: 720, fps: 60, bitrateKbps: 8000, maxBitrateKbps: 8000 },
 } as const;
 export type PresetId = keyof typeof VIDEO_PRESETS;
 export const DEFAULT_PRESET: PresetId = '1080p30';
 export const MIN_BITRATE_KBPS = 1500;
-export const MAX_BITRATE_KBPS = 12000;
+export const MAX_BITRATE_KBPS = 16000;

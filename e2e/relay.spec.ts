@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSignalingServer, type SignalingServer } from '../packages/signaling/src/index';
 import { Relay, type ViewerStatus } from '../apps/sender/src/main/relay';
+import { BitrateGovernor } from '../packages/webrtc-core/src/governor';
 
 /**
  * Repetidor local de verdade (werift): o "app" (uma página do Chrome) codifica o vídeo UMA vez
@@ -320,4 +321,34 @@ test('repetidor: espectador que recusa a faixa de vídeo (porta 0, sem H.264) re
   expect(frames[0]!.key).toBe(true); // começa por um quadro-chave
   console.log('quadros pelo DataChannel:', frames.length, 'primeiro:', frames[0]);
   await pc.close();
+});
+
+test('repetidor: perda na rede do espectador chega ao controle de taxa, que baixa só a taxa', async ({ browser }) => {
+  test.setTimeout(90_000);
+  // repetidor com 15% de perda simulada na saída para o espectador
+  await relay.close();
+  relay = new Relay({
+    getIceServers: () => [],
+    relayOnly: () => false,
+    signal: (m) => srv.sendFromHost(m),
+    onViewers: (l) => (viewersNow = l),
+    log: () => {},
+    testViewerLossPct: 15,
+  });
+  await startApp(browser);
+  const v = await openViewer(browser);
+  await expect.poll(() => viewerState(v), { timeout: 25_000 }).toBe('live');
+  const gov = new BitrateGovernor(4000, 1000);
+  let decision: ReturnType<BitrateGovernor['update']> = null;
+  let seen: Awaited<ReturnType<Relay['linkStats']>> | null = null;
+  for (let i = 0; i < 20 && !decision; i++) {
+    await v.waitForTimeout(1000);
+    seen = await relay.linkStats();
+    decision = gov.update(Date.now(), seen.links, seen.sentKbps);
+  }
+  console.log('rede do espectador:', JSON.stringify(seen), 'decisão:', decision);
+  expect(seen!.sentKbps).toBeGreaterThan(0);
+  expect(seen!.links[0]!.lossPct).toBeGreaterThan(5);
+  expect(decision).toMatchObject({ reason: 'perda' });
+  expect(decision!.capKbps).toBeLessThan(4000);
 });

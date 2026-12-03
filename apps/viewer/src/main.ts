@@ -482,10 +482,10 @@ function createPc(): RTCPeerConnection {
     };
   }
   p.ontrack = (ev) => {
+    setPlayoutCushion(ev.receiver);
     if (ev.track.kind === 'video') {
       if (VIDEO_MODE === 'mse') return;
       video.srcObject = new MediaStream([ev.track]);
-      // Sem forçar jitterBufferTarget = 0: isso causava travadinhas.
       void video.play().catch(() => {});
     } else if (ev.transceiver.mid) {
       addAudioTrack(ev.transceiver.mid, ev.track);
@@ -594,6 +594,21 @@ function closeAll() {
 }
 
 /* ---------------- Estatísticas ---------------- */
+
+/**
+ * Colchão de reprodução (ms), igual no vídeo e no áudio para não perder a sincronia.
+ * Com ~0,15 s de folga, um pacote perdido na internet é pedido de novo e chega antes da hora
+ * de mostrar o quadro: a imagem não congela. Sem folga (0), cada perda virava travadinha.
+ * Custa ~0,15 s a mais de atraso, o que não se nota assistindo.
+ */
+const PLAYOUT_CUSHION_MS = 150;
+function setPlayoutCushion(receiver: RTCRtpReceiver) {
+  try {
+    if ('jitterBufferTarget' in receiver) (receiver as RTCRtpReceiver & { jitterBufferTarget: number | null }).jitterBufferTarget = PLAYOUT_CUSHION_MS;
+  } catch {
+    /* navegador antigo: segue com o buffer automático */
+  }
+}
 
 let statsTimer: number | undefined;
 let lastSample: StatsSample | null = null;

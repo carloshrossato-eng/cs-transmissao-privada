@@ -1,6 +1,6 @@
-import { MAX_AUDIO_TRACKS, VIDEO_PRESETS, type ControlMessage, type PresetId, type ServerToHost } from '@cs/protocol';
-import { applyEncodingTarget, isHardwareEncoder, sampleVideoStats, type StatsSample } from '@cs/webrtc-core';
-import type { EncoderCounters, RelayViewer } from '../shared/api';
+import { MAX_AUDIO_TRACKS, MIN_BITRATE_KBPS, VIDEO_PRESETS, type ControlMessage, type PresetId, type ServerToHost } from '@cs/protocol';
+import { applyEncodingTarget, BitrateGovernor, DEGRADATION_FALLBACKS, isHardwareEncoder, sampleVideoStats, type Degradation, type StatsSample } from '@cs/webrtc-core';
+import type { EncoderCounters, RelayLinks, RelayViewer } from '../shared/api';
 import { AudioHub } from './game-audio';
 
 export type Phase = 'idle' | 'starting' | 'waiting' | 'live' | 'error';
@@ -97,6 +97,11 @@ export class Broadcaster {
   private slots = new Map<string, AudioSlotInfo>();
   private wantedAudio: AudioChoice[] = [];
   private audioBusy = Promise.resolve();
+  /** Preferências de degradação a tentar (a primeira que o navegador aceitar fica). */
+  private degradations: Degradation[] = [...DEGRADATION_FALLBACKS];
+  private degradationLogged = false;
+  /** Taxa conforme a rede dos espectadores (nunca acima da escolhida; resolução e FPS não mudam). */
+  private gov = new BitrateGovernor(8000, MIN_BITRATE_KBPS);
 
   /** O link já abre de fora (o túnel avisou depois do início). */
   private tunnelOk = false;
@@ -106,6 +111,7 @@ export class Broadcaster {
     this.unsubs.push(() => document.removeEventListener('visibilitychange', this.flush));
     this.unsubs.push(window.api.onSignal((m) => this.onSignal(m)));
     this.unsubs.push(window.api.onFocus((f) => this.onFocus(f.title)));
+    this.unsubs.push(window.api.onLinks((s) => void this.onLinks(s)));
     this.unsubs.push(
       window.api.onViewers((list) => {
         const phase: Phase = !this.active || this.snap.phase === 'starting' ? this.snap.phase : list.some((v) => v.state === 'live') ? 'live' : 'waiting';
@@ -183,6 +189,7 @@ export class Broadcaster {
     if (this.active) return;
     this.preset = preset;
     this.maxBitrateKbps = maxBitrateKbps;
+    this.gov = new BitrateGovernor(maxBitrateKbps, MIN_BITRATE_KBPS);
     this.set({ phase: 'starting', error: null, notices: [], paused: false, away: false, linkChanged: false, viewers: [], stats: null, hardwareEncoder: null });
     try {
       await this.capture();
@@ -344,6 +351,8 @@ export class Broadcaster {
   async setPreset(preset: PresetId, maxBitrateKbps: number) {
     this.preset = preset;
     this.maxBitrateKbps = maxBitrateKbps;
+    this.gov.setCeiling(maxBitrateKbps);
+    this.dismiss('net-rate');
     const p = VIDEO_PRESETS[preset];
     if (this.videoTrack) {
       await this.videoTrack
@@ -357,15 +366,53 @@ export class Broadcaster {
   private async applyParams() {
     const up = this.up;
     if (!up?.ready) return;
-    const params = up.video.getParameters();
-    applyEncodingTarget(params as any, { maxBitrateKbps: this.maxBitrateKbps, maxFps: VIDEO_PRESETS[this.preset].fps });
-    await up.video.setParameters(params).catch((e) => console.warn('setParameters', e));
+    // Qualidade fixa (sem o navegador reduzir resolução/FPS); se não aceitar, tenta a próxima.
+    for (const degradation of this.degradations) {
+      const params = up.video.getParameters();
+      applyEncodingTarget(params as any, { maxBitrateKbps: Math.min(this.maxBitrateKbps, this.gov.capKbps), maxFps: VIDEO_PRESETS[this.preset].fps, degradation });
+      try {
+        await up.video.setParameters(params);
+        if (this.degradations[0] !== degradation || !this.degradationLogged) {
+          this.degradationLogged = true;
+          window.api.logEvent('codificador-adaptacao', { preferencia: degradation });
+        }
+        this.degradations = this.degradations.slice(this.degradations.indexOf(degradation));
+        break;
+      } catch (e) {
+        console.warn('setParameters', degradation, e);
+      }
+    }
     for (const t of up.audio) {
       const ap = t.sender.getParameters();
       if (!ap.encodings.length) ap.encodings.push({});
       ap.encodings.forEach((e) => (e.maxBitrate = 128_000));
       await t.sender.setParameters(ap).catch(() => {});
     }
+  }
+
+  /* ---------- taxa conforme a rede dos espectadores ---------- */
+
+  private async onLinks(s: RelayLinks) {
+    // sem vídeo saindo (pausa / fora do jogo), perda e fila não dizem nada sobre a taxa
+    if (!this.active || this.snap.paused || this.snap.away || !this.up?.ready) return;
+    const d = this.gov.update(performance.now(), s.links, s.sentKbps);
+    if (!d) return;
+    window.api.logEvent('taxa-rede', {
+      kbps: d.capKbps,
+      motivo: d.reason,
+      perdaPct: Math.round(d.lossPct * 10) / 10,
+      filaMs: d.queueMs,
+      enviandoKbps: s.sentKbps,
+    });
+    const mbps = (k: number) => (k / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+    if (d.capKbps < this.maxBitrateKbps * 0.95) {
+      this.notice({
+        id: 'net-rate',
+        kind: 'info',
+        text: `A internet não está dando conta de ${mbps(this.maxBitrateKbps)} Mbps agora: taxa em ${mbps(d.capKbps)} Mbps para não travar (resolução e FPS mantidos). Volta sozinha quando a rede melhorar.`,
+      });
+    } else this.dismiss('net-rate');
+    await this.applyParams();
   }
 
   /* ---------- só o jogo ---------- */

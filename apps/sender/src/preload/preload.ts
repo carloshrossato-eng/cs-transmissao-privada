@@ -25,6 +25,7 @@ const api: SenderApi = {
   relayControl: (msg) => ipcRenderer.send('relay:control', msg),
   relayTracks: (list) => ipcRenderer.send('relay:tracks', list),
   onViewers: (cb) => on('relay:viewers', cb),
+  onLinks: (cb) => on('relay:links', cb),
   onTunnel: (cb) => on('tunnel:event', cb),
   listAudioWindows: () => ipcRenderer.invoke('audio:windows'),
   startAudio: (slot, hwnd) => ipcRenderer.invoke('audio:start', slot, hwnd),

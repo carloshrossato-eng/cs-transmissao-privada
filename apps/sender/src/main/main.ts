@@ -37,6 +37,8 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 // A transmissão continua com a janela minimizada.
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
+// Janela do app coberta pelo jogo não é tratada como "em segundo plano" (sem perder prioridade).
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true } },
@@ -123,6 +125,7 @@ async function logAppStart() {
 const PERF_MS = 10_000;
 const loopDelay = monitorEventLoopDelay({ resolution: 20 });
 let perfTimer: NodeJS.Timeout | undefined;
+let linkTimer: NodeJS.Timeout | undefined;
 const PROC_NAMES: Record<string, string> = { Browser: 'principal', Tab: 'tela', GPU: 'gpu' };
 
 /** Últimos contadores de captura/codificação vindos da janela do app, e os do relatório anterior. */
@@ -203,6 +206,14 @@ function startPerf(r: Relay) {
   loopDelay.reset();
   loopDelay.enable();
   log('perf-start', { nucleos: cpus().length, intervaloS: PERF_MS / 1000, fpsAlvo });
+  // rede dos espectadores → janela do app, que ajusta a taxa (BitrateGovernor)
+  linkTimer = setInterval(() => {
+    if (relay !== r || !r.viewerCount) return;
+    void r
+      .linkStats()
+      .then((s) => relay === r && win?.webContents.send('relay:links', s))
+      .catch(() => {});
+  }, 1000);
   perfTimer = setInterval(() => {
     // CPU em % de UM núcleo (100 = um núcleo inteiro), somada por tipo de processo
     const cpu: Record<string, number> = {};
@@ -288,6 +299,8 @@ function addToSummary(sistemaCpu: number | null, atrasoMax: number, a: Record<st
 function stopPerf() {
   clearInterval(perfTimer);
   perfTimer = undefined;
+  clearInterval(linkTimer);
+  linkTimer = undefined;
   loopDelay.disable();
   const s = summary;
   summary = null;
@@ -607,6 +620,8 @@ async function startSession(): Promise<Result<SessionInfo>> {
       signal: (msg) => sig.sendFromHost(msg),
       onViewers: (list) => win?.webContents.send('relay:viewers', list),
       log,
+      // só em desenvolvimento: simula perda na rede dos espectadores (testar o controle de taxa)
+      testViewerLossPct: app.isPackaged ? undefined : Number(process.env.DEV_VIEWER_LOSS) || undefined,
     });
     relay = r;
     startPerf(r);
@@ -771,23 +786,36 @@ function setupTray() {
 
 /* ---------------- IPC ---------------- */
 
-/* ---------------- Prioridade baixa (o jogo vem primeiro) ---------------- */
+/* ---------------- Prioridades (o jogo vem primeiro, a transmissão não engasga) ---------------- */
 
 /**
- * Prioridades dos processos do app, para o CS2 vir primeiro sem a transmissão travar:
+ * Processos por onde cada quadro passa: ACIMA do normal. Juntos usam ~2% de UM núcleo, então
+ * não tiram nada que o jogo sinta; mas, se perdem a vez para o CS2, o quadro atrasa e o
+ * espectador vê engasgo:
  *
- * - processo de GPU (captura da janela + codificador da placa): ACIMA do normal. Ele usa
- *   ~0,3% de CPU, então não tira nada do jogo; mas no Windows a prioridade do processo também
- *   pesa na fila da placa de vídeo, e "abaixo do normal" fazia a captura perder a vez para o
- *   jogo e pular quadros (a captura caía para ~14–22 FPS com o CS2 aberto).
- * - janela do app (onde roda o envio WebRTC): normal (também usa <1% de CPU).
- * - o resto (processo principal, túnel, helpers): abaixo do normal.
+ * - GPU: captura da janela + codificador da placa. No Windows a prioridade do processo também
+ *   pesa na fila da placa de vídeo; "abaixo do normal" fazia a captura cair para ~14–22 FPS.
+ * - principal: o repetidor, que copia cada pacote de vídeo/áudio para cada espectador.
+ * - janela do app: o envio WebRTC (fila de envio, ritmo dos pacotes) e o áudio do jogo.
+ * - serviços de rede, áudio e captura do Chromium (os pacotes UDP saem pelo de rede).
+ *
+ * O resto (túnel, que só leva a sinalização, e serviços ociosos): abaixo do normal.
+ * Os helpers de áudio herdam "normal" do principal (no Windows, filho de processo "abaixo do
+ * normal" nasce "abaixo do normal" também, e o áudio podia falhar com o jogo pesado).
  */
-let priorityLogged = false;
-function lowerPriority() {
-  const { PRIORITY_BELOW_NORMAL: below, PRIORITY_NORMAL: normal, PRIORITY_ABOVE_NORMAL: above } = osConstants.priority;
-  const want = new Map<number, number>([[process.pid, below]]);
-  for (const m of app.getAppMetrics()) want.set(m.pid, m.type === 'GPU' ? above : m.type === 'Tab' ? normal : below);
+const CRITICAL_SERVICE_RE = /network|audio|video_capture/i;
+let priorityLogged = '';
+function setPriorities() {
+  const { PRIORITY_BELOW_NORMAL: below, PRIORITY_ABOVE_NORMAL: above } = osConstants.priority;
+  const want = new Map<number, number>([[process.pid, above]]);
+  const high: string[] = [];
+  const low: string[] = [];
+  for (const m of app.getAppMetrics()) {
+    const critical =
+      m.type === 'Browser' || m.type === 'GPU' || m.type === 'Tab' || (m.type === 'Utility' && CRITICAL_SERVICE_RE.test(m.serviceName ?? ''));
+    want.set(m.pid, critical ? above : below);
+    (critical ? high : low).push(m.type === 'Utility' ? (m.serviceName ?? m.name ?? 'Utility').replace(/\.mojom\..*/, '') : m.type);
+  }
   for (const t of liveTunnels) if (t.pid) want.set(t.pid, below);
   for (const [pid, prio] of want) {
     try {
@@ -796,9 +824,11 @@ function lowerPriority() {
       /* processo já saiu */
     }
   }
-  if (!priorityLogged) {
-    priorityLogged = true;
-    log('prioridades', { gpu: 'acima-do-normal', janela: 'normal', resto: 'abaixo-do-normal' });
+  // grava só quando o conjunto de processos muda (ex.: o serviço de áudio sobe ao ligar o som)
+  const key = `${high.sort().join(',')}|${low.sort().join(',')}`;
+  if (key !== priorityLogged) {
+    priorityLogged = key;
+    log('prioridades', { acimaDoNormal: high.join(', '), abaixoDoNormal: [...low, liveTunnels.size ? 'tunel' : ''].filter(Boolean).join(', ') });
   }
 }
 /** Só aceita IPC vindo da nossa página (app://bundle), no frame principal da nossa janela. */
@@ -816,7 +846,7 @@ function handle(channel: string, fn: Handler) {
   });
 }
 /** Eventos que a janela do app pode gravar no log. */
-const RENDERER_EVENTS = new Set(['captura-iniciada', 'captura-mudou', 'captura-parada', 'codificador', 'aviso']);
+const RENDERER_EVENTS = new Set(['captura-iniciada', 'captura-mudou', 'captura-parada', 'codificador', 'codificador-adaptacao', 'taxa-rede', 'aviso']);
 /** Só um nível, chaves curtas, números/booleanos e textos curtos (nada de objetos arbitrários no log). */
 function sanitizeLogData(raw: unknown): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -958,9 +988,9 @@ app.whenReady().then(async () => {
   registerIpc();
   createWindow();
   setupTray();
-  lowerPriority();
+  setPriorities();
   warmUp();
-  setInterval(lowerPriority, 15_000);
+  setInterval(setPriorities, 15_000);
 });
 
 app.on('second-instance', () => {

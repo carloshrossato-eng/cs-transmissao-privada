@@ -69,7 +69,9 @@ function sanitize(s: Settings): Settings {
     gameOnly: s.gameOnly !== false,
     sendMic: s.sendMic === true,
     presetId,
-    maxBitrateKbps: Math.min(MAX_BITRATE_KBPS, Math.max(MIN_BITRATE_KBPS, Number(s.maxBitrateKbps) || VIDEO_PRESETS[presetId].bitrateKbps)),
+    // A taxa segue sempre o preset (não há controle de taxa na tela): um valor salvo por uma
+    // versão antiga (ex.: 6000 em 1080p30) deixava a imagem pior sem o usuário saber.
+    maxBitrateKbps: Math.min(MAX_BITRATE_KBPS, Math.max(MIN_BITRATE_KBPS, VIDEO_PRESETS[presetId].bitrateKbps)),
   };
 }
 

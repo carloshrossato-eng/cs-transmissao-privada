@@ -35,7 +35,7 @@ describe('applyEncodingTarget', () => {
       { maxBitrateKbps: 6000, maxFps: 30 },
     );
     expect(p.encodings[0]).toMatchObject({ maxBitrate: 6_000_000, maxFramerate: 30, scaleResolutionDownBy: 1 });
-    expect(p.degradationPreference).toBe('balanced');
+    expect(p.degradationPreference).toBe('maintain-framerate-and-resolution');
     const q = applyEncodingTarget({ encodings: [{}] as Array<Record<string, unknown>>, degradationPreference: '' }, {
       maxBitrateKbps: 1,
       maxFps: 60,

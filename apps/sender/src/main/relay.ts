@@ -32,16 +32,16 @@ import { MAX_AUDIO_TRACKS, type AudioTrackInfo, type ControlMessage, type HostTo
 const BASELINE = '42001f';
 const CONSTRAINED_BASELINE = '42e01f';
 
-const h264 = (profile: string) =>
+const h264 = (profile: string, twcc = true) =>
   new RTCRtpCodecParameters({
     mimeType: 'video/H264',
     clockRate: 90000,
-    rtcpFeedback: [useNACK(), usePLI(), useFIR(), useTWCC()],
+    rtcpFeedback: twcc ? [useNACK(), usePLI(), useFIR(), useTWCC()] : [useNACK(), usePLI(), useFIR()],
     parameters: `level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=${profile}`,
   });
 
-const codecs = (profiles: string[]) => ({
-  video: profiles.map(h264),
+const codecs = (profiles: string[], twcc = true) => ({
+  video: profiles.map((p) => h264(p, twcc)),
   audio: [
     new RTCRtpCodecParameters({
       mimeType: 'audio/opus',
@@ -78,6 +78,8 @@ interface MseSink {
 }
 /** Fila do DataChannel acima disso (~1 s de vídeo): descarta até o próximo quadro-chave. */
 const MSE_MAX_BUFFERED = 1024 * 1024;
+/** Fila do DataChannel acima disso: a rede da TV Box não está dando conta (pede taxa menor). */
+const MSE_BACKLOG = 256 * 1024;
 
 interface Viewer {
   id: string;
@@ -92,6 +94,16 @@ interface Viewer {
   /** Contadores do relatório anterior (para calcular a diferença). */
   perfPrev?: { bytes: number; nacks: number; plis: number; rtx: number };
 }
+
+const KEYFRAME_MIN_INTERVAL_MS = 1000;
+/**
+ * A entrada (loopback) NÃO negocia transport-cc/abs-send-time. O retorno TWCC gerado aqui em JS
+ * chegava "atrasado" para o estimador do Chrome, que via congestionamento onde não há:
+ * medido em 2026-12-02, o alvo do codificador ficava preso em 4864 kbps com 6000 escolhidos e
+ * os 2 primeiros segundos saíam a 7–10 FPS. Sem TWCC: 6000 cravados e 30 FPS desde o início.
+ * (Com os espectadores o TWCC continua: lá a rede é de verdade.)
+ */
+const UPSTREAM_TWCC = false;
 
 /** Por que um quadro-chave foi pedido ao codificador. */
 type KeyReason = 'entrada' | 'pli' | 'tv';
@@ -130,6 +142,8 @@ export interface RelayOptions {
   signal: (msg: HostToServer) => void;
   onViewers: (list: ViewerStatus[]) => void;
   log: (event: string, data?: Record<string, unknown>) => void;
+  /** Só para testes: simula perda de pacotes na saída para os espectadores (%). */
+  testViewerLossPct?: number;
 }
 
 export class Relay {
@@ -158,8 +172,8 @@ export class Relay {
     this.upVideo = null;
     this.upAudio = Array(MAX_AUDIO_TRACKS).fill(null);
     const up = new RTCPeerConnection({
-      codecs: codecs([BASELINE]),
-      headerExtensions: headerExtensions(),
+      codecs: codecs([BASELINE], UPSTREAM_TWCC),
+      headerExtensions: UPSTREAM_TWCC ? headerExtensions() : { video: [useSdesMid()], audio: [useSdesMid()] },
       iceServers: [],
       iceUseDefaultStunServer: false,
       iceUseIpv6: false,
@@ -191,21 +205,27 @@ export class Relay {
     await up.setRemoteDescription({ type: 'offer', sdp: offerSdp });
     await up.setLocalDescription(await up.createAnswer());
     await waitGathering(up);
-    // Loopback não tem limite de banda: pede ao codificador que já comece na taxa-alvo.
+    // Loopback não tem limite de banda: o codificador começa E fica na taxa escolhida.
+    // (Com mínimo de 60%, o estimador de banda do loopback oscilava sozinho entre ~4 e ~5,8 Mbps
+    // com 6 Mbps definidos, e a imagem piorava em cena rápida sem motivo nenhum de rede.)
     const sdp = up.localDescription!.sdp.replace(
       /a=fmtp:(\d+) (.*packetization-mode=1.*)/g,
       (_l, pt: string, params: string) =>
-        `a=fmtp:${pt} ${params};x-google-start-bitrate=${targetKbps};x-google-min-bitrate=${Math.round(targetKbps * 0.6)};x-google-max-bitrate=${maxKbps}`,
+        `a=fmtp:${pt} ${params};x-google-start-bitrate=${targetKbps};x-google-min-bitrate=${targetKbps};x-google-max-bitrate=${maxKbps}`,
     );
     this.opts.log('relay-upstream');
     return sdp;
   }
 
-  /** Pede um quadro-chave ao codificador (no máximo 2 por segundo). */
+  /**
+   * Pede um quadro-chave ao codificador (no máximo 1 por segundo, salvo quem acabou de entrar).
+   * Cada quadro-chave é 5–10× maior que um quadro normal e vai para TODOS os espectadores:
+   * um espectador com rede ruim pedindo vários seguidos fazia a imagem de todo mundo engasgar.
+   */
   private requestKeyFrame(reason: KeyReason, force = false) {
     this.perf.asked[reason]++;
     const now = Date.now();
-    if (!this.upVideo || (!force && now - this.lastPli < 500)) return;
+    if (!this.upVideo || (!force && now - this.lastPli < KEYFRAME_MIN_INTERVAL_MS)) return;
     this.lastPli = now;
     this.perf.sent++;
     const ssrc = this.upVideo.track.ssrc;
@@ -227,6 +247,8 @@ export class Relay {
       // repasse direto: nada de segurar pacotes no repetidor
       bandwidthEstimator: 'none',
       retransmissionHistory: { durationMs: 1500, maxPackets: 4096, maxBytes: 4 * 1024 * 1024, minRetransmitIntervalMs: 30 },
+      // werift 0.29 descarta quando `perda/100 < Math.random()` (invertido): 85 = 15% de perda
+      ...(this.opts.testViewerLossPct ? { debug: { outboundPacketLoss: 100 - this.opts.testViewerLossPct } } : {}),
     });
     const video = pc.addTransceiver('video', { direction: 'sendonly' });
     if (this.upVideo) await video.sender.replaceTrack(this.upVideo.track);
@@ -369,6 +391,7 @@ export class Relay {
   /** Conta o que o codificador entrega: taxa, quadros e quadros-chave (e o tamanho deles). */
   private countUpstream(rtp: { header: { timestamp: number; marker: boolean }; payload: Buffer }) {
     const p = this.perf;
+    this.linkBytes += rtp.payload.length;
     p.packets++;
     p.bytes += rtp.payload.length;
     if (rtp.header.marker) p.frames++;
@@ -436,6 +459,43 @@ export class Relay {
       pedidosChave: { ...c.asked, enviados: c.sent },
       espectadores: viewers,
     };
+  }
+
+  /* ---------------- rede dos espectadores (para o controle de taxa) ---------------- */
+
+  private linkBytes = 0;
+  private linkAt = Date.now();
+
+  /**
+   * Perda e RTT do último relatório RTCP de cada espectador, e quanto o codificador está
+   * mandando agora. Chamado ~1×/s; o app decide a taxa (BitrateGovernor).
+   */
+  async linkStats(): Promise<{ sentKbps: number; links: Array<{ id: string; lossPct: number | null; rttMs: number | null; backlog?: boolean }> }> {
+    const now = Date.now();
+    const dt = Math.max(0.001, (now - this.linkAt) / 1000);
+    const sentKbps = Math.round((this.linkBytes * 8) / dt / 1000);
+    this.linkBytes = 0;
+    this.linkAt = now;
+    const links: Array<{ id: string; lossPct: number | null; rttMs: number | null; backlog?: boolean }> = [];
+    for (const v of this.viewers.values()) {
+      if (v.state !== 'live' && v.state !== 'unstable') continue;
+      if (v.mse) {
+        links.push({ id: v.id, lossPct: null, rttMs: null, backlog: v.mse.dc.bufferedAmount > MSE_BACKLOG });
+        continue;
+      }
+      try {
+        let rem: any;
+        for (const s of (await v.video.sender.getStats()).values()) if (s.type === 'remote-inbound-rtp') rem = s;
+        links.push({
+          id: v.id,
+          lossPct: typeof rem?.fractionLost === 'number' ? rem.fractionLost * 100 : null,
+          rttMs: typeof rem?.roundTripTime === 'number' ? rem.roundTripTime * 1000 : null,
+        });
+      } catch {
+        /* espectador saindo */
+      }
+    }
+    return { sentKbps, links };
   }
 
   /* ---------------- controle (DataChannel) ---------------- */

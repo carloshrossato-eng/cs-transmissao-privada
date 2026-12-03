@@ -12,11 +12,11 @@ Um app para Windows que transmite o Counter-Strike 2 ao vivo para **até 5 amigo
 
 ## Leveza (para não pesar no jogo)
 
-- **Uma codificação por espectador, na GPU.** Não há gravação extra rodando em segundo plano (o replay e os clipes foram removidos por pesarem demais).
+- **Uma codificação só, na GPU, para todos os espectadores** (o repetidor copia os pacotes para cada um). Não há gravação extra rodando em segundo plano (o replay e os clipes foram removidos por pesarem demais).
 - **Fora do jogo, nada é codificado:** com "Só o jogo", ao sair do CS o envio de vídeo para.
-- **Prioridade no Windows:** o app, o túnel e os componentes de áudio rodam "abaixo do normal", então o CS2 sempre tem preferência na CPU. A exceção é a parte que captura a janela e codifica na placa de vídeo, que fica "acima do normal": ela quase não usa CPU, e com prioridade baixa perdia a vez na placa de vídeo para o jogo, fazendo a transmissão pular quadros.
+- **Prioridade no Windows:** as partes por onde cada quadro passa (captura e codificador na placa, o repetidor, o envio pela rede e o áudio) ficam "acima do normal". Juntas usam ~2% de um núcleo, então o CS2 não sente; mas com prioridade baixa elas perdiam a vez para o jogo e a transmissão pulava quadros ou engasgava. O túnel (que só leva a sinalização) fica "abaixo do normal".
 - **App minimizado não redesenha a tela,** e as estatísticas são lidas a cada 2 s.
-- **Cada espectador a mais custa uma codificação na GPU e ~8 Mbps de upload** (em 1080p30). Se perder FPS com vários amigos, use 720p · 30 FPS.
+- **Cada espectador a mais não custa GPU, só upload:** até 5 Mbps (720p30), 8 (720p60), 10 (1080p30) ou 16 Mbps (1080p60) por espectador, em cena de muito movimento. Se o upload não der conta, a taxa cai sozinha (ver "Rede ruim").
 
 ## Por que capturar o monitor e não a janela do CS
 
@@ -80,8 +80,9 @@ Existem dois caminhos.
 
 - **Captura:** pelo Windows Graphics Capture, a forma oficial e eficiente do Windows.
 - **Codificação na GPU:** no teste, `NVIDIA H.264 Encoder MFT` por hardware. O app avisa se cair na CPU.
-- **Rede ruim:** o WebRTC ajusta a qualidade sozinho, reduzindo um pouco a resolução e o FPS ao mesmo tempo para continuar liso.
-- **Início rápido:** a transmissão começa já a 3 Mbps; o padrão 1080p30 usa até 8 Mbps.
+- **Qualidade fixa:** a resolução e o FPS ficam sempre os do preset escolhido; o navegador não os reduz por conta própria. A taxa também começa e fica na do preset.
+- **Rede ruim:** se um espectador começa a perder pacotes (ou o atraso dele sobe, sinal de modem cheio) por 2 leituras seguidas, o app baixa **só a taxa**, até no mínimo 30% da do preset, e mostra um aviso. Quando a rede fica limpa por 10 s, a taxa volta aos poucos. Como o vídeo é um só, o espectador com a pior rede define a taxa de todos.
+- **Espectador:** ~0,15 s de folga na reprodução, para que um pacote perdido seja reenviado antes da hora de mostrar o quadro (sem travadinha).
 - **Medir o impacto no FPS:** use `scripts\bench\run-bench.ps1` com o PresentMon. A meta é perder até 5% de FPS.
 
 ## Segurança e privacidade

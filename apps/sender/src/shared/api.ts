@@ -83,6 +83,11 @@ export interface RelayViewer {
  * principal a cada 2 s para a linha "perf" do log. Separa "a captura entrega poucos quadros"
  * de "o codificador descarta quadros".
  */
+export interface RelayLinks {
+  sentKbps: number;
+  links: Array<{ id: string; lossPct: number | null; rttMs: number | null; backlog?: boolean }>;
+}
+
 export interface EncoderCounters {
   /** Quadros entregues pela captura ao WebRTC (media-source.frames). */
   sourceFrames: number;
@@ -122,6 +127,8 @@ export interface SenderApi {
   /** Nomes das faixas de áudio (índice do transceiver de áudio). */
   relayTracks(list: Array<{ index: number; name: string; active: boolean }>): void;
   onViewers(cb: (list: RelayViewer[]) => void): () => void;
+  /** ~1×/s com espectadores: perda/RTT de cada um e a taxa que está saindo (controle de taxa). */
+  onLinks(cb: (s: RelayLinks) => void): () => void;
   onTunnel(cb: (ev: TunnelEvent) => void): () => void;
   listAudioWindows(): Promise<AudioWindow[]>;
   startAudio(slot: string, hwnd: string): Promise<Result<null>>;
