@@ -32,8 +32,9 @@ export const WIN_TIMER_TICK_MS = 1000 / 64;
 const TIMER_MARGIN_MS = 2.5;
 
 /**
- * FPS a pedir para a captura de tela, um pouco acima do preset (o codificador limita a saída
- * em `fps` com maxFramerate).
+ * FPS a pedir para a captura de tela quando o relógio do Windows está grosso: um pouco acima do
+ * preset, e o codificador aceita esse mesmo teto (não descarta quadro; ver capMode 'folga' no
+ * broadcaster do app).
  *
  * Motivo (medido nos logs com o jogo aberto): com a janela do app coberta pelo jogo, o Windows
  * ignora o pedido de relógio fino e o intervalo de captura do Chromium é arredondado para cima

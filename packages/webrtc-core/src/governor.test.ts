@@ -85,6 +85,55 @@ describe('BitrateGovernor', () => {
     expect(reasons).toContain('recuperando'); // limpa no piso: começa a subir
   });
 
+  it('espectador que entra já congestionado (RTT de segundos) conta como fila desde o início', () => {
+    // visto em partida: RTT 2,5 s na primeira leitura; antes a fila parecia zero
+    const g = make(10000, ['b']);
+    const b = { id: 'b', lossPct: 0, retxPct: 0, rttMs: 2500 };
+    g.update(0, [b], 10000);
+    expect(g.update(1000, [b], 10000)).toMatchObject({ reason: 'fila', capKbps: 7500 });
+  });
+
+  it('um espectador com rede que não aguenta nem o piso não derruba a imagem de quem tem rede boa', () => {
+    // a: RTT 2 ms (rede boa); b: fila de segundos que não melhora em nenhuma taxa
+    const g = make(10000, ['a', 'b']);
+    const a = { id: 'a', lossPct: 0, retxPct: 0, rttMs: 2 };
+    const b = { id: 'b', lossPct: 25, retxPct: 0, rttMs: 3000 };
+    const reasons: string[] = [];
+    let lowest = 10000;
+    for (let t = 0; t < 30_000; t += 1000) {
+      const d = g.update(t, [a, b], g.capKbps);
+      if (d) reasons.push(d.reason);
+      lowest = Math.min(lowest, g.capKbps);
+    }
+    expect(lowest).toBe(2500); // tentou: desceu até 1/4
+    expect(reasons.at(-1)).toBe('sem-efeito');
+    expect(g.capKbps).toBe(10000);
+    // por 2 min o b não manda mais na taxa
+    for (let t = 30_000; t < 120_000; t += 1000) expect(g.update(t, [a, b], 10000)).toBeNull();
+  });
+
+  it('sozinho com a rede que não aguenta: fica no piso (é o melhor para ele), não volta', () => {
+    const g = make(10000, ['b']);
+    const b = { id: 'b', lossPct: 25, retxPct: 0, rttMs: 3000 };
+    const reasons: string[] = [];
+    for (let t = 0; t < 60_000; t += 1000) {
+      const d = g.update(t, [b], g.capKbps);
+      if (d) reasons.push(d.reason);
+    }
+    expect(reasons).not.toContain('sem-efeito');
+    expect(g.capKbps).toBe(2500);
+  });
+
+  it('o excluído volta a contar quando quem tem rede boa sai', () => {
+    const g = make(10000, ['a', 'b']);
+    const a = { id: 'a', lossPct: 0, retxPct: 0, rttMs: 2 };
+    const b = { id: 'b', lossPct: 25, retxPct: 0, rttMs: 3000 };
+    for (let t = 0; t < 30_000; t += 1000) g.update(t, [a, b], g.capKbps);
+    expect(g.capKbps).toBe(10000);
+    g.update(30_000, [b], 10000);
+    expect(g.update(31_000, [b], 10000)).toMatchObject({ reason: 'fila' });
+  });
+
   it('se ignorar não resolveu da primeira vez, ignora por mais tempo na seguinte', () => {
     const g = make(10000);
     const wifi = { id: 'a', lossPct: 0, retxPct: 25, rttMs: 40 };

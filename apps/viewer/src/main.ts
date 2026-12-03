@@ -494,6 +494,7 @@ function createPc(): RTCPeerConnection {
   p.onicecandidate = (ev) => wsSend({ type: 'ice', candidate: ev.candidate ? ev.candidate.toJSON() : null });
   p.ondatachannel = (ev) => {
     const dc = ev.channel;
+    controlDc = dc;
     dc.onmessage = (m) => {
       const c = parseMessage(ControlMessageSchema, String(m.data));
       if (!c) return;
@@ -597,11 +598,13 @@ function closeAll() {
 
 /**
  * Colchão de reprodução (ms), igual no vídeo e no áudio para não perder a sincronia.
- * Com ~0,15 s de folga, um pacote perdido na internet é pedido de novo e chega antes da hora
- * de mostrar o quadro: a imagem não congela. Sem folga (0), cada perda virava travadinha.
- * Custa ~0,15 s a mais de atraso, o que não se nota assistindo.
+ * Com 1 s de folga, um pacote perdido na internet pode ser pedido de novo várias vezes e um
+ * quadro-chave grande (150–280 KB, ~0,5 s para chegar num 4G de 3–4 Mbps) chega antes da hora
+ * de mostrar: a imagem não congela. Com 0,15 s só dava tempo de um pedido, e no 4G engasgava.
+ * Custa 1 s de atraso (quem está na mesma call do Discord ouve a voz antes de ver a jogada).
+ * O repetidor guarda 3 s do que enviou para atender esses pedidos (retransmissionHistory).
  */
-const PLAYOUT_CUSHION_MS = 150;
+const PLAYOUT_CUSHION_MS = 1000;
 function setPlayoutCushion(receiver: RTCRtpReceiver) {
   try {
     if ('jitterBufferTarget' in receiver) (receiver as RTCRtpReceiver & { jitterBufferTarget: number | null }).jitterBufferTarget = PLAYOUT_CUSHION_MS;
@@ -612,6 +615,58 @@ function setPlayoutCushion(receiver: RTCRtpReceiver) {
 
 let statsTimer: number | undefined;
 let lastSample: StatsSample | null = null;
+
+/* ---------------- Relatório de reprodução (vai para o log de quem transmite) ---------------- */
+
+/**
+ * O transmissor só sabe o que enviou; isto conta o que apareceu aqui: quadros decodificados e
+ * mostrados, travadas, quadros jogados fora, o colchão e o quanto o intervalo entre quadros varia.
+ * São contadores acumulados (o app calcula a diferença); nada pessoal, só números.
+ */
+const PLAYBACK_REPORT_EVERY = 5; // a cada 5 leituras de 1 s
+let controlDc: RTCDataChannel | null = null;
+let statsTicks = 0;
+let presentedFrames = -1;
+(function watchPresented() {
+  type Meta = { presentedFrames: number };
+  const v = video as HTMLVideoElement & { requestVideoFrameCallback?: (cb: (now: number, meta: Meta) => void) => number };
+  if (typeof v.requestVideoFrameCallback !== 'function') return;
+  const loop = (_now: number, meta: Meta) => {
+    presentedFrames = meta.presentedFrames;
+    v.requestVideoFrameCallback!(loop);
+  };
+  v.requestVideoFrameCallback(loop);
+})();
+
+function reportPlayback(rep: RTCStatsReport) {
+  const dc = controlDc;
+  if (!dc || dc.readyState !== 'open') return;
+  let s: any;
+  rep.forEach((x: any) => {
+    if (x.type === 'inbound-rtp' && (x.kind === 'video' || x.mediaType === 'video')) s = x;
+  });
+  if (!s) return;
+  const n = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : -1);
+  try {
+    dc.send(
+      JSON.stringify({
+        type: 'playback',
+        t: Math.round(performance.now()),
+        dec: n(s.framesDecoded),
+        drop: n(s.framesDropped),
+        frz: n(s.freezeCount),
+        frzS: n(s.totalFreezesDuration),
+        jbd: n(s.jitterBufferDelay),
+        jbe: n(s.jitterBufferEmittedCount),
+        ifd: n(s.totalInterFrameDelay),
+        ifd2: n(s.totalSquaredInterFrameDelay),
+        pres: presentedFrames,
+      }),
+    );
+  } catch {
+    /* canal fechando */
+  }
+}
 /** App da TV Box (marca no user agent): sem barra nem painel na tela, então não mede nada. */
 const TV_APP = /CSTransmissaoTV\//.test(navigator.userAgent);
 // estilos do modo TV ficam no viewer.css (o CSP da página bloqueia <style> injetado pelo app)
@@ -621,9 +676,12 @@ function startStats() {
   stopStats();
   if (TV_APP) return; // TV Box fraca: poupa o getStats() a cada segundo
   lastSample = null;
+  statsTicks = 0;
   statsTimer = window.setInterval(async () => {
     if (!pc) return;
-    const s = sampleVideoStats(await pc.getStats(), 'in', lastSample);
+    const rep = await pc.getStats();
+    if (++statsTicks % PLAYBACK_REPORT_EVERY === 0) reportPlayback(rep);
+    const s = sampleVideoStats(rep, 'in', lastSample);
     if (!s) return;
     lastSample = s;
     qualityEl.textContent = state === 'live' || state === 'unstable' ? formatQuality(s) : '';

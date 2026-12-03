@@ -47,6 +47,11 @@ describe('captureFps', () => {
     expect(coarse(captureFps(30))).toBeCloseTo(32, 1);
     expect(coarse(captureFps(60))).toBeCloseTo(64, 1);
   });
+
+  it('preset 50: sem folga o relógio grosso daria 32; com folga, 64 (nunca abaixo do preset)', () => {
+    expect(coarse(50)).toBeCloseTo(32, 1);
+    expect(coarse(captureFps(50))).toBeGreaterThanOrEqual(50);
+  });
 });
 
 describe('applyEncodingTarget', () => {

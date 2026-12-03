@@ -161,12 +161,18 @@ export const VIDEO_PRESETS = {
   // não aparecer bloco nem "borrão" nas viradas. Em cena parada o codificador gasta bem menos.
   // Se a internet de quem envia (ou de quem assiste) não der conta, o repetidor baixa só a taxa
   // (ver BitrateGovernor), sem mexer na resolução nem no FPS.
+  //
+  // 50 FPS em vez de 60 (2026-12-03): um quadro a cada 20 ms cabe certinho no relógio de 1 ms do
+  // Windows (16,7 ms viravam 17 e o máximo era 59), e sobra fôlego na placa de vídeo dividida com
+  // o CS2 — no 60 a captura oscilava entre 43 e 59 nas partidas. 50 uniforme fica mais liso na tela.
+  '1080p50': { label: '1080p · 50 FPS', width: 1920, height: 1080, fps: 50, bitrateKbps: 14000, maxBitrateKbps: 14000 },
   '1080p30': { label: '1080p · 30 FPS', width: 1920, height: 1080, fps: 30, bitrateKbps: 10000, maxBitrateKbps: 10000 },
-  '1080p60': { label: '1080p · 60 FPS', width: 1920, height: 1080, fps: 60, bitrateKbps: 16000, maxBitrateKbps: 16000 },
+  '720p50': { label: '720p · 50 FPS', width: 1280, height: 720, fps: 50, bitrateKbps: 7000, maxBitrateKbps: 7000 },
   '720p30': { label: '720p · 30 FPS', width: 1280, height: 720, fps: 30, bitrateKbps: 5000, maxBitrateKbps: 5000 },
-  '720p60': { label: '720p · 60 FPS', width: 1280, height: 720, fps: 60, bitrateKbps: 8000, maxBitrateKbps: 8000 },
 } as const;
 export type PresetId = keyof typeof VIDEO_PRESETS;
 export const DEFAULT_PRESET: PresetId = '1080p30';
+/** Presets que existiram e saíram: quem tinha um deles salvo passa para o equivalente. */
+export const LEGACY_PRESETS: Readonly<Record<string, PresetId>> = { '1080p60': '1080p50', '720p60': '720p50' };
 export const MIN_BITRATE_KBPS = 1500;
 export const MAX_BITRATE_KBPS = 16000;

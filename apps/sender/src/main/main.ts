@@ -18,7 +18,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import path from 'node:path';
 import { existsSync, writeFileSync, rmSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { ControlMessageSchema, MAX_AUDIO_TRACKS, MAX_VIEWERS, parseMessage, VIDEO_PRESETS, type IceServer } from '@cs/protocol';
 import { createSignalingServer, createTurnCredentials, type SignalingServer } from '@cs/signaling';
 import { cleanupStaleTunnel, startTunnel, TunnelError, type Tunnel, type TunnelConfig } from '@cs/tunnel';
@@ -44,7 +44,34 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true } },
 ]);
 
-if (!app.requestSingleInstanceLock()) app.quit();
+/* ---------------- Memória do processo principal ---------------- */
+
+/**
+ * O repetidor (werift) cria muitos objetos de vida curta a cada pacote, e o V8 deixa a "área dos
+ * novos" do processo principal crescer até ~40 MB. Com 2 MB ela fica em ~4 MB: medido transmitindo
+ * 1080p50 para 2 espectadores, o app todo foi de ~640 para ~570 MB, com a mesma CPU e o mesmo FPS.
+ * O V8 do processo principal só aceita isso na linha de comando, então o app instalado se reabre
+ * uma vez, sozinho, com a opção (uma fração de segundo a mais para abrir).
+ */
+const MAIN_JS_FLAGS = '--max-semi-space-size=2';
+const RELAUNCH_ENV = 'CSTP_REABERTO';
+function relaunchWithJsFlags(): boolean {
+  // versão portátil: o lançador apaga a pasta temporária quando o 1º processo sai, então não reabre
+  const portable = !!process.env.PORTABLE_EXECUTABLE_DIR;
+  if (!app.isPackaged || portable || process.env[RELAUNCH_ENV] || process.argv.some((a) => a.startsWith('--js-flags'))) return false;
+  process.env[RELAUNCH_ENV] = '1'; // o processo novo herda: nunca reabre em loop
+  app.relaunch({ args: [...process.argv.slice(1), `--js-flags=${MAIN_JS_FLAGS}`] });
+  app.exit(0);
+  return true;
+}
+// mesma identidade do atalho (barra de tarefas) antes e depois de reabrir
+app.setAppUserModelId('local.cs-transmissao-privada');
+/** Este processo vai embora (outra cópia já aberta, ou reabrindo com a opção acima). */
+let leaving = false;
+if (!app.requestSingleInstanceLock()) {
+  leaving = true;
+  app.quit();
+} else leaving = relaunchWithJsFlags();
 
 /* ---------------- Caminhos ---------------- */
 
@@ -179,7 +206,8 @@ function encoderReport(dt: number): Record<string, unknown> | null {
   const out: Record<string, unknown> = {
     capturaFps: c.trackTotal !== null && p.trackTotal !== null ? r1((c.trackTotal - p.trackTotal) / dt) : null,
     capturaDescartadosFps: c.trackDiscarded !== null && p.trackDiscarded !== null ? r1((c.trackDiscarded - p.trackDiscarded) / dt) : null,
-    entregueFps: r1(d('sourceFrames') / dt),
+    // a fonte zera a contagem quando a resolução da tela muda (ex.: o jogo fecha): sem número negativo
+    entregueFps: d('sourceFrames') >= 0 ? r1(d('sourceFrames') / dt) : null,
     codificadoFps: r1(encoded / dt),
     enviadoFps: r1(d('framesSent') / dt),
     msPorQuadro: encoded ? r1((d('totalEncodeTime') * 1000) / encoded) : null,
@@ -219,15 +247,23 @@ function startPerf(r: Relay) {
   perfTimer = setInterval(() => {
     // CPU em % de UM núcleo (100 = um núcleo inteiro), somada por tipo de processo
     const cpu: Record<string, number> = {};
+    const ramKB: Record<string, number> = {};
+    let appKB = 0;
     for (const m of app.getAppMetrics()) {
       const k = PROC_NAMES[m.type] ?? 'outros';
       cpu[k] = Math.round(((cpu[k] ?? 0) + m.cpu.percentCPUUsage) * 10) / 10;
+      const kb = m.memory?.workingSetSize ?? 0;
+      ramKB[k] = (ramKB[k] ?? 0) + kb;
+      appKB += kb;
     }
+    const ramMB = Object.fromEntries(Object.entries(ramKB).map(([k, kb]) => [k, Math.round(kb / 1024)]));
     // PC inteiro (jogo incluso): % de todos os núcleos ocupados e RAM livre
     const sysNow = cpuTimes();
     const sistemaCpu = sysNow.total > sysPrev.total ? Math.round(100 - ((sysNow.idle - sysPrev.idle) / (sysNow.total - sysPrev.total)) * 100) : null;
     sysPrev = sysNow;
-    const pc = { cpuPct: sistemaCpu, ramLivreGB: Math.round((freemem() / 1024 ** 3) * 10) / 10 };
+    // ramAppMB: memória do próprio app (todos os processos); com o PC sem RAM livre, tudo engasga
+    // ramMB: a mesma memória separada por processo (principal = repetidor, tela = janela do app)
+    const pc = { cpuPct: sistemaCpu, ramLivreGB: Math.round((freemem() / 1024 ** 3) * 10) / 10, ramAppMB: Math.round(appKB / 1024), ramMB };
     // atraso do processo principal (onde o repetidor roda): alto = repasse engasgando
     const atrasoMs = { p99: Math.round(loopDelay.percentile(99) / 1e5) / 10, max: Math.round(loopDelay.max / 1e5) / 10 };
     loopDelay.reset();
@@ -825,6 +861,7 @@ function setPriorities() {
       /* processo já saiu */
     }
   }
+  keepFineTimer([...want].filter(([, prio]) => prio === above).map(([pid]) => pid));
   // grava só quando o conjunto de processos muda (ex.: o serviço de áudio sobe ao ligar o som)
   const key = `${high.sort().join(',')}|${low.sort().join(',')}`;
   if (key !== priorityLogged) {
@@ -832,6 +869,31 @@ function setPriorities() {
     log('prioridades', { acimaDoNormal: high.join(', '), abaixoDoNormal: [...low, liveTunnels.size ? 'tunel' : ''].filter(Boolean).join(', ') });
   }
 }
+/**
+ * Windows 11: com a janela do app coberta pelo jogo (ou minimizada), o Windows deixa de honrar o
+ * relógio fino que o Chromium pede e a captura só acorda a cada 15,625 ms — 30 FPS pedidos viram
+ * 21–26 (medido). O helper marca os processos críticos do app para sempre honrar o relógio e
+ * não entrar em modo de eficiência (SetProcessInformation / ProcessPowerThrottling).
+ * Cada PID uma vez só; o resultado vai para o log (`relogio-fino`).
+ */
+const fineTimerDone = new Set<number>();
+function keepFineTimer(pids: number[]) {
+  if (process.platform !== 'win32' || !existsSync(audioHelperPath)) return;
+  const todo = pids.filter((p) => p > 0 && !fineTimerDone.has(p));
+  if (!todo.length) return;
+  todo.forEach((p) => fineTimerDone.add(p));
+  execFile(audioHelperPath, ['--no-throttle', ...todo.map(String)], { windowsHide: true, timeout: 5000 }, (err, out) => {
+    let res: Array<{ ok?: boolean }> = [];
+    try {
+      res = JSON.parse(String(out));
+    } catch {
+      /* helper antigo ou erro: fica sem */
+    }
+    const ok = res.filter((r) => r.ok === true).length;
+    log('relogio-fino', { processos: todo.length, ok, ...(err ? { erro: String(err.message).slice(0, 120) } : {}) });
+  });
+}
+
 /** Só aceita IPC vindo da nossa página (app://bundle), no frame principal da nossa janela. */
 function trusted(e: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
   const frame = e.senderFrame;
@@ -847,7 +909,7 @@ function handle(channel: string, fn: Handler) {
   });
 }
 /** Eventos que a janela do app pode gravar no log. */
-const RENDERER_EVENTS = new Set(['captura-iniciada', 'captura-mudou', 'captura-parada', 'codificador', 'codificador-adaptacao', 'taxa-rede', 'aviso']);
+const RENDERER_EVENTS = new Set(['captura-iniciada', 'captura-mudou', 'captura-parada', 'captura-ritmo', 'codificador', 'codificador-adaptacao', 'taxa-rede', 'aviso']);
 /** Só um nível, chaves curtas, números/booleanos e textos curtos (nada de objetos arbitrários no log). */
 function sanitizeLogData(raw: unknown): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -951,6 +1013,7 @@ function registerIpc() {
 /* ---------------- Inicialização ---------------- */
 
 app.whenReady().then(async () => {
+  if (leaving) return;
   void logAppStart().catch(() => {});
   await cleanupStaleTunnel(pidFile()).then((killed) => killed && log('stale-tunnel-killed'));
 

@@ -15,6 +15,7 @@ import {
 } from 'werift';
 import { H264Depacketizer, encodeFrameChunks, normalizeH264AnswerLevels, toAvcc } from '@cs/webrtc-core';
 import { MAX_AUDIO_TRACKS, type AudioTrackInfo, type ControlMessage, type HostToServer, type IceServer } from '@cs/protocol';
+import { parsePlayback, playbackDelta, type PlaybackSnap } from './playback';
 
 /**
  * Repetidor local (SFU): o vídeo é codificado UMA vez pelo navegador do app e chega aqui
@@ -95,9 +96,22 @@ interface Viewer {
   perfPrev?: { bytes: number; nacks: number; plis: number; rtx: number; sent: number; lost: number };
   /** Contadores da leitura anterior do controle de taxa (perda no intervalo). */
   linkPrev?: { sent: number; lost: number; rtx: number };
+  /** Último quadro-chave que este espectador provocou. */
+  lastKeyAsk?: number;
+  /** Último relatório de reprodução do espectador e o usado no relatório "perf" anterior. */
+  playback?: PlaybackSnap;
+  playbackPrev?: PlaybackSnap;
 }
 
+
 const KEYFRAME_MIN_INTERVAL_MS = 1000;
+/**
+ * Cada espectador provoca no máximo 1 quadro-chave a cada 3 s. Em partida, um espectador com
+ * a rede afogada (RTT de 2–7 s) pediu ~2 por segundo: 60 quadros-chave em 3 minutos, cada um
+ * 150–280 KB indo para TODOS — a imagem de quem tinha rede boa pulsava junto, e as rajadas
+ * afogavam ainda mais a rede dele. O primeiro pedido é atendido na hora.
+ */
+const VIEWER_KEYFRAME_MIN_MS = 3000;
 /**
  * A entrada (loopback) NÃO negocia transport-cc/abs-send-time. O retorno TWCC gerado aqui em JS
  * chegava "atrasado" para o estimador do Chrome, que via congestionamento onde não há:
@@ -207,6 +221,7 @@ export class Relay {
     await up.setRemoteDescription({ type: 'offer', sdp: offerSdp });
     await up.setLocalDescription(await up.createAnswer());
     await waitGathering(up);
+    const bufKB = enlargeUdpBuffers(up, UPSTREAM_RECV_BUFFER);
     // Loopback não tem limite de banda: o codificador começa E fica na taxa escolhida.
     // (Com mínimo de 60%, o estimador de banda do loopback oscilava sozinho entre ~4 e ~5,8 Mbps
     // com 6 Mbps definidos, e a imagem piorava em cena rápida sem motivo nenhum de rede.)
@@ -215,7 +230,8 @@ export class Relay {
       (_l, pt: string, params: string) =>
         `a=fmtp:${pt} ${params};x-google-start-bitrate=${targetKbps};x-google-min-bitrate=${targetKbps};x-google-max-bitrate=${maxKbps}`,
     );
-    this.opts.log('relay-upstream');
+    this.opts.log('relay-upstream', { bufferKB: bufKB });
+    this.upPrev = null;
     return sdp;
   }
 
@@ -248,7 +264,9 @@ export class Relay {
       iceUseIpv6: false,
       // repasse direto: nada de segurar pacotes no repetidor
       bandwidthEstimator: 'none',
-      retransmissionHistory: { durationMs: 1500, maxPackets: 4096, maxBytes: 4 * 1024 * 1024, minRetransmitIntervalMs: 30 },
+      // 3 s do que foi enviado: o espectador espera 1 s antes de mostrar e pode pedir de novo
+      // várias vezes nesse tempo (16 Mbps × 3 s ≈ 6 MB e ~5.000 pacotes por espectador)
+      retransmissionHistory: { durationMs: 3000, maxPackets: 8192, maxBytes: 8 * 1024 * 1024, minRetransmitIntervalMs: 30 },
       // werift 0.29 descarta quando `perda/100 < Math.random()` (invertido): 85 = 15% de perda
       ...(this.opts.testViewerLossPct ? { debug: { outboundPacketLoss: 100 - this.opts.testViewerLossPct } } : {}),
     });
@@ -265,7 +283,15 @@ export class Relay {
     const v: Viewer = { id, label, pc, video, audio, dc, state: 'connecting', retries: old?.retries ?? 0 };
     this.viewers.set(id, v);
 
-    video.sender.onPictureLossIndication.subscribe(() => this.requestKeyFrame('pli'));
+    video.sender.onPictureLossIndication.subscribe(() => {
+      const now = Date.now();
+      if (v.lastKeyAsk !== undefined && now - v.lastKeyAsk < VIEWER_KEYFRAME_MIN_MS) {
+        this.perf.asked.pli++; // conta o pedido, mas não manda outro quadro-chave para todos
+        return;
+      }
+      v.lastKeyAsk = now;
+      this.requestKeyFrame('pli');
+    });
     pc.onDataChannel.subscribe((ch) => {
       if (ch.label === 'video' && this.viewers.get(id) === v) this.attachMse(v, ch);
     });
@@ -273,6 +299,10 @@ export class Relay {
       if (s !== 'open') return;
       if (this.status) this.sendTo(v, { type: this.status });
       this.sendTracks(v);
+    });
+    dc.onMessage.subscribe((m) => {
+      const p = parsePlayback(m);
+      if (p) v.playback = p;
     });
     pc.onIceCandidate.subscribe((c) => {
       this.opts.signal({ type: 'ice', viewerId: id, candidate: c ? { candidate: c.candidate, sdpMid: c.sdpMid ?? null, sdpMLineIndex: c.sdpMLineIndex ?? null } : null });
@@ -282,6 +312,8 @@ export class Relay {
       if (s === 'connected') {
         v.state = 'live';
         v.retries = 0;
+        // rajada de quadro-chave para até 5 espectadores de uma vez: fila de envio folgada
+        enlargeUdpBuffers(pc, VIEWER_SEND_BUFFER, 'send');
         this.requestKeyFrame('entrada', true); // quem acabou de entrar recebe imagem na hora
       } else if (s === 'disconnected') v.state = 'unstable';
       else if (s === 'failed') {
@@ -446,6 +478,8 @@ export class Relay {
       const prev = v.perfPrev ?? { bytes: 0, nacks: 0, plis: 0, rtx: 0, sent: 0, lost: 0 };
       const dSent = cur.sent - prev.sent;
       v.perfPrev = cur;
+      const tela = v.playback && v.playbackPrev ? playbackDelta(v.playbackPrev, v.playback) : null;
+      if (v.playback) v.playbackPrev = v.playback;
       viewers.push({
         ...base,
         via: 'rtp',
@@ -457,6 +491,7 @@ export class Relay {
         reenvios: cur.rtx - prev.rtx,
         plis: cur.plis - prev.plis,
         ...(await pathOf(v)),
+        ...(tela ? { tela } : {}),
       });
     }
     return {
@@ -466,10 +501,39 @@ export class Relay {
         fps: round1(c.frames / dt),
         chaves: c.keys,
         chaveKB: c.keys ? Math.round(c.keyBytes / c.keys / 1024) : 0,
+        ...(await this.upstreamLoss()),
       },
       pedidosChave: { ...c.asked, enviados: c.sent },
       espectadores: viewers,
     };
+  }
+
+  /** Contadores do vídeo que chega do codificador no relatório anterior. */
+  private upPrev: { recv: number; lost: number; nacks: number } | null = null;
+
+  /**
+   * Pacotes de vídeo que o codificador mandou e NÃO chegaram ao repetidor (dentro do PC).
+   * Perdido aqui = perdido para TODOS os espectadores. `subidaPerdidos` conta os que faltaram
+   * (já descontando os que chegaram depois por reenvio); `subidaNacks`, quantas vezes o
+   * repetidor pediu reenvio ao codificador.
+   */
+  private async upstreamLoss(): Promise<Record<string, number>> {
+    const tr = this.upVideo?.transceiver;
+    if (!tr) return {};
+    try {
+      let s: any;
+      for (const x of (await tr.receiver.getStats()).values() as Iterable<any>) {
+        if (x.type === 'inbound-rtp') s = x;
+      }
+      if (!s) return {};
+      const cur = { recv: s.packetsReceived ?? 0, lost: s.packetsLost ?? 0, nacks: s.nackCount ?? 0 };
+      const prev = this.upPrev;
+      this.upPrev = cur;
+      if (!prev || cur.recv < prev.recv) return {};
+      return { subidaPerdidos: Math.max(0, cur.lost - prev.lost), subidaNacks: Math.max(0, cur.nacks - prev.nacks) };
+    } catch {
+      return {};
+    }
   }
 
   /* ---------------- rede dos espectadores (para o controle de taxa) ---------------- */
@@ -580,7 +644,21 @@ export class Relay {
 }
 
 /** Caminho da conexão do espectador: direto (host/srflx) ou pelo servidor TURN (relay). */
-async function pathOf(v: Viewer): Promise<{ via_rede?: string }> {
+/** Endereço da rede da casa (ou nome mDNS ".local", que só resolve na mesma rede). */
+function isLanAddress(addr: string): boolean {
+  if (/\.local$/i.test(addr)) return true;
+  const m = /^(\d+)\.(\d+)\./.exec(addr);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+
+/**
+ * Por onde o espectador está ligado: `rede` = "local" (mesma casa), "internet" ou "turn".
+ * Não grava o IP, só a classificação.
+ */
+async function pathOf(v: Viewer): Promise<{ via_rede?: string; rede?: string }> {
   try {
     const rep = await v.pc.getStats();
     let pair: any;
@@ -588,10 +666,54 @@ async function pathOf(v: Viewer): Promise<{ via_rede?: string }> {
       if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') pair = s;
     }
     const local: any = pair && rep.get(pair.localCandidateId);
-    return local?.candidateType ? { via_rede: local.candidateType } : {};
+    const remote: any = pair && rep.get(pair.remoteCandidateId);
+    const out: { via_rede?: string; rede?: string } = {};
+    if (local?.candidateType) out.via_rede = local.candidateType;
+    if (remote) {
+      out.rede =
+        remote.candidateType === 'relay' || local?.candidateType === 'relay'
+          ? 'turn'
+          : typeof remote.address === 'string' && isLanAddress(remote.address)
+            ? 'local'
+            : 'internet';
+    }
+    return out;
   } catch {
     return {};
   }
+}
+
+/**
+ * O vídeo chega do codificador por UDP no próprio PC (loopback). O Windows dá a cada socket
+ * UDP um buffer de recepção pequeno (~64 KB ≈ 20 ms de vídeo numa rajada de quadro-chave):
+ * se o processo principal se ocupa um pouco mais que isso (o log mostra pausas de 100–160 ms),
+ * os pacotes que chegam nesse meio-tempo transbordam e somem para TODOS os espectadores.
+ * Em 2026-12-03 02:43, ~4% dos pacotes sumiram assim e a imagem congelou 7 s nos dois
+ * espectadores (o de casa e o do 4G) ao mesmo tempo. Com alguns MB, aguenta pausas de >1 s.
+ * Retorna o tamanho que o Windows aceitou (KB), ou 0 se não achou o socket.
+ */
+const UPSTREAM_RECV_BUFFER = 8 * 1024 * 1024;
+const VIEWER_SEND_BUFFER = 4 * 1024 * 1024;
+function enlargeUdpBuffers(pc: RTCPeerConnection, bytes: number, kind: 'recv' | 'send' = 'recv'): number {
+  let kb = 0;
+  for (const t of ((pc as any).iceTransports ?? []) as any[]) {
+    for (const p of (t?.connection?.protocols ?? []) as any[]) {
+      const s = p?.transport?.socket;
+      if (!s || typeof s.setRecvBufferSize !== 'function') continue;
+      try {
+        if (kind === 'recv') {
+          s.setRecvBufferSize(bytes);
+          kb = Math.max(kb, Math.round(s.getRecvBufferSize() / 1024));
+        } else {
+          s.setSendBufferSize(bytes);
+          kb = Math.max(kb, Math.round(s.getSendBufferSize() / 1024));
+        }
+      } catch {
+        /* socket ainda não ligado / fechado */
+      }
+    }
+  }
+  return kb;
 }
 
 function waitGathering(pc: RTCPeerConnection, timeoutMs = 3000): Promise<void> {

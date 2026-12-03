@@ -58,6 +58,8 @@ const GAME_TITLE_RE = /counter-strike|cs2/i;
 const SLOTS = Array.from({ length: MAX_AUDIO_TRACKS }, (_, i) => `s${i}`);
 /** Escolha especial de áudio: o microfone (sua voz). */
 export const MIC = 'mic';
+/** Janela de medição do FPS da captura (ver Broadcaster.checkCaptureRate). */
+const CAPTURE_CHECK_MS = 5000;
 
 /**
  * Coordena captura, sessão e as faixas de áudio. O vídeo é codificado UMA vez e enviado
@@ -90,6 +92,15 @@ export class Broadcaster {
   private awayTimer: number | undefined;
   private startToken = 0;
   private statsTimer: number | undefined;
+  /**
+   * Ritmo da captura. 'exato': pede o FPS do preset (com o relógio fino do Windows funcionando,
+   * sai cravado e uniforme). 'folga': pede um pouco acima (`captureFps`) e codifica TODOS os
+   * quadros — com o relógio grosso a captura sai uniforme em 32/64 FPS, e cortar para 30/60 no
+   * codificador descartava 1 quadro a cada ~16 (um "pulinho" de 62 ms duas vezes por segundo).
+   * Troca sozinho conforme o FPS medido (ver checkCaptureRate).
+   */
+  private capMode: 'exato' | 'folga' = 'exato';
+  private capProbe: { t: number; total: number; low: number; high: number } | null = null;
   private unsubs: Array<() => void> = [];
   private hub = new AudioHub();
   /** Faixas de microfone (por faixa). */
@@ -258,10 +269,58 @@ export class Broadcaster {
 
   /* ---------- captura ---------- */
 
+  /** FPS pedido à captura e teto do codificador (iguais: o codificador nunca descarta quadro). */
+  private captureRate(): number {
+    const fps = VIDEO_PRESETS[this.preset].fps;
+    return this.capMode === 'exato' ? fps : captureFps(fps);
+  }
+
+  /**
+   * A cada ~5 s compara o FPS que a captura entregou com o do preset:
+   * - 'exato' entregando 50–93% do pedido (relógio grosso: 30 → 21–26) duas vezes seguidas → 'folga';
+   * - 'folga' entregando mais de 110% (relógio fino voltou: 35/77) duas vezes seguidas → 'exato'.
+   * Abaixo de 50% não decide nada (tela parada também entrega pouco quadro).
+   */
+  private checkCaptureRate() {
+    const total = (this.videoTrack as any)?.stats?.totalFrames;
+    if (typeof total !== 'number' || this.snap.paused || this.snap.away) {
+      this.capProbe = null;
+      return;
+    }
+    const now = performance.now();
+    const p = this.capProbe;
+    if (!p || total < p.total) {
+      this.capProbe = { t: now, total, low: 0, high: 0 };
+      return;
+    }
+    if (now - p.t < CAPTURE_CHECK_MS) return;
+    const fps = ((total - p.total) * 1000) / (now - p.t);
+    const target = VIDEO_PRESETS[this.preset].fps;
+    p.low = this.capMode === 'exato' && fps >= target * 0.5 && fps < target * 0.93 ? p.low + 1 : 0;
+    p.high = this.capMode === 'folga' && fps > target * 1.1 ? p.high + 1 : 0;
+    p.t = now;
+    p.total = total;
+    if (p.low < 2 && p.high < 2) return;
+    p.low = 0;
+    p.high = 0;
+    this.capMode = this.capMode === 'exato' ? 'folga' : 'exato';
+    void this.applyCaptureRate(fps);
+  }
+
+  private async applyCaptureRate(measuredFps: number) {
+    const p = VIDEO_PRESETS[this.preset];
+    const f = this.captureRate();
+    await this.videoTrack?.applyConstraints({ width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: f, max: f } }).catch(() => {});
+    await this.applyParams();
+    window.api.logEvent('captura-ritmo', { modo: this.capMode, pedidoFps: f, medidoFps: Math.round(measuredFps * 10) / 10 });
+  }
+
   private async capture() {
     const p = VIDEO_PRESETS[this.preset];
+    this.capMode = 'exato';
+    this.capProbe = null;
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: captureFps(p.fps), max: captureFps(p.fps) } },
+      video: { width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: this.captureRate(), max: this.captureRate() } },
       audio: false,
     });
     const track = stream.getVideoTracks()[0];
@@ -367,9 +426,11 @@ export class Broadcaster {
     this.gov.setCeiling(maxBitrateKbps);
     this.dismiss('net-rate');
     const p = VIDEO_PRESETS[preset];
+    this.capMode = 'exato';
+    this.capProbe = null;
     if (this.videoTrack) {
       await this.videoTrack
-        .applyConstraints({ width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: captureFps(p.fps), max: captureFps(p.fps) } })
+        .applyConstraints({ width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: this.captureRate(), max: this.captureRate() } })
         .catch(() => {});
       window.api.logEvent('captura-mudou', captureInfo(this.videoTrack, preset, maxBitrateKbps));
     }
@@ -382,7 +443,7 @@ export class Broadcaster {
     // Qualidade fixa (sem o navegador reduzir resolução/FPS); se não aceitar, tenta a próxima.
     for (const degradation of this.degradations) {
       const params = up.video.getParameters();
-      applyEncodingTarget(params as any, { maxBitrateKbps: Math.min(this.maxBitrateKbps, this.gov.capKbps), maxFps: VIDEO_PRESETS[this.preset].fps, degradation });
+      applyEncodingTarget(params as any, { maxBitrateKbps: Math.min(this.maxBitrateKbps, this.gov.capKbps), maxFps: this.captureRate(), degradation });
       try {
         await up.video.setParameters(params);
         if (this.degradations[0] !== degradation || !this.degradationLogged) {
@@ -643,6 +704,7 @@ export class Broadcaster {
     this.statsTimer = window.setInterval(async () => {
       const up = this.up;
       if (!up?.ready) return;
+      this.checkCaptureRate();
       const report = await up.pc.getStats();
       this.reportEncoder(report);
       const s = sampleVideoStats(report, 'out', up.lastSample);

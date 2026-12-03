@@ -4,6 +4,7 @@
 //! Uso:
 //!   audio-helper --list-windows        → JSON [{hwnd,pid,exe,title}] no stdout
 //!   audio-helper --list-processes      → JSON [{pid,ppid,exe}] no stdout (todos, por snapshot)
+//!   audio-helper --no-throttle <PID>…  → relógio fino/sem modo de eficiência nos processos do APP → JSON [{pid,ok}]
 //!   audio-helper --hwnd <HWND decimal> → PCM s16le 48 kHz estéreo no stdout
 //!   audio-helper --pid <PID>           → idem
 //!
@@ -32,7 +33,10 @@ use windows::Win32::System::Com::{CoInitializeEx, IAgileObject, IAgileObject_Imp
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenProcess, ProcessPowerThrottling, SetEvent, SetProcessInformation, WaitForSingleObject, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION,
+};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
@@ -386,6 +390,40 @@ fn watch_foreground() {
     }
 }
 
+/* ---------------- relógio fino (só nos processos do próprio app) ---------------- */
+
+/// Pede ao Windows 11 que não economize energia nestes processos: continua honrando o relógio
+/// fino que o Chromium pede (com o app coberto pelo jogo, o Windows passava a acordar a captura
+/// só a cada 15,625 ms e 30 FPS viravam 21–26) e não os põe em modo de eficiência.
+/// O app passa somente os PIDs dos próprios processos (Electron); nunca o do jogo.
+fn no_throttle(pids: &[u32]) -> Vec<String> {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0, // 0 = nunca reduzir
+    };
+    pids.iter()
+        .map(|&pid| {
+            let ok = unsafe {
+                match OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
+                    Ok(h) => {
+                        let r = SetProcessInformation(
+                            h,
+                            ProcessPowerThrottling,
+                            &state as *const _ as *const core::ffi::c_void,
+                            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                        );
+                        let _ = CloseHandle(h);
+                        r.is_ok()
+                    }
+                    Err(_) => false,
+                }
+            };
+            format!("{{\"pid\":{pid},\"ok\":{ok}}}")
+        })
+        .collect()
+}
+
 /* ---------------- main ---------------- */
 
 fn main() {
@@ -413,6 +451,12 @@ fn main() {
             .map(|(p, pp, exe)| format!("{{\"pid\":{p},\"ppid\":{pp},\"exe\":{}}}", json_str(exe)))
             .collect();
         println!("[{}]", items.join(","));
+        return;
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--no-throttle") {
+        let pids: Vec<u32> = args[i + 1..].iter().filter_map(|a| a.parse::<u32>().ok()).filter(|&p| p != 0).take(64).collect();
+        println!("[{}]", no_throttle(&pids).join(","));
         return;
     }
 

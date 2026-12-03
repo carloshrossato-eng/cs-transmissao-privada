@@ -65,18 +65,28 @@ const UP_STEP_MS = 3000;
 const UP_FACTOR = 1.1;
 const RTT_WINDOW_MS = 60_000;
 /**
+ * RTT acima disto já é fila, mesmo sem saber o "normal" do espectador. Sem isso, quem entra
+ * já congestionado (visto em partida: RTT de 2,5 s na primeira leitura, chegando a 7 s) tinha
+ * o próprio congestionamento como referência e a fila parecia zero.
+ */
+const RTT_OK_MS = 400;
+/**
  * Primeiros segundos de um espectador não contam: o primeiro relatório depois de entrar
  * costuma vir com perda alta que não é da rede (visto nos logs: 80% logo após entrar,
  * com quase nenhum pedido de reenvio).
  */
 export const WARMUP_MS = 5000;
+/** Piso para perda (Wi-Fi de quem assiste perdendo pacote): metade da taxa escolhida. */
+const LOSS_FLOOR_RATIO = 0.5;
+/** Piso para fila (a rede não aguenta a taxa): um quarto. */
+const QUEUE_FLOOR_RATIO = 0.25;
 /**
- * "Baixar ajudou?" Ao chegar no piso, espera o efeito (SETTLE_MS) e mede por EVAL_MS. Se o
- * sinal que fez baixar continua quase igual (≥ 60% do que era), não é falta de banda (é o
- * Wi-Fi de quem assiste perdendo pacote, celular economizando energia…): volta à taxa de antes
- * e ignora esse sinal por IGNORE_MS, que dobra a cada vez seguida (até 16 min). Visto em
- * partida: um espectador com 20–25% de reenvio continuou igual em 3 Mbps, e o outro, com rede
- * boa, viu a imagem a 4 Mbps em vez de 10 à toa.
+ * "Baixar ajudou?" Ao chegar no piso, espera o efeito (SETTLE_MS) e mede por EVAL_MS o espectador
+ * que fez baixar. Se continua quase igual (≥ 60% do que era), baixar mais não resolve:
+ * - só perda, sem fila: é o Wi-Fi dele, a taxa não muda isso → a perda DELE deixa de contar;
+ * - fila (a rede dele não aguenta nem o piso) e há outros assistindo → ele deixa de mandar na
+ *   taxa de todos (quem tem rede boa vê nítido; ele trava). Sozinho, fica no piso (melhor para ele).
+ * Em ambos volta à taxa de antes, por IGNORE_MS, que dobra a cada vez seguida (até 16 min).
  */
 const SETTLE_MS = 3000;
 export const EVAL_MS = 8000;
@@ -85,6 +95,14 @@ export const IGNORE_MS = 120_000;
 const IGNORE_MAX_MS = 16 * 60_000;
 
 type Signal = 'perda' | 'fila';
+interface LinkScore {
+  id: string;
+  perda: number;
+  fila: number;
+  loss: number;
+  retx: number;
+  queue: number;
+}
 
 export class BitrateGovernor {
   private ceiling: number;
@@ -96,16 +114,15 @@ export class BitrateGovernor {
   private rtts = new Map<string, Array<{ t: number; v: number }>>();
   private seen = new Map<string, { since: number; reports?: number }>();
   private lastFresh = -Infinity;
-  /** Reduções em andamento: de onde partiu, por qual sinal e quão ruim ele estava. */
-  private episode: { startCap: number; kind: Signal; startScore: number; evalFrom: number | null; sum: number; n: number } | null = null;
-  private ignoreUntil: Record<Signal, number> = { perda: -Infinity, fila: -Infinity };
-  private ignoreMs: Record<Signal, number> = { perda: IGNORE_MS, fila: IGNORE_MS };
+  /** Reduções em andamento: de onde partiu, por qual sinal, por causa de quem. */
+  private episode: { startCap: number; kind: Signal; link: string; startScore: number; evalFrom: number | null; sum: number; qsum: number; n: number } | null = null;
+  /** Espectadores que deixaram de mandar na taxa: só a perda deles, ou tudo. */
+  private excluded = new Map<string, { until: number; what: 'perda' | 'tudo' }>();
+  private ignoreMs = new Map<string, number>();
 
   constructor(
     ceilingKbps: number,
     private readonly minKbps = 1500,
-    /** Nunca abaixo desta fração da taxa escolhida (abaixo disso a imagem fica pior que travar um pouco). */
-    private readonly floorRatio = 0.5,
   ) {
     this.ceiling = ceilingKbps;
     this.cap = ceilingKbps;
@@ -115,8 +132,9 @@ export class BitrateGovernor {
     return this.cap;
   }
 
-  private get floor() {
-    return Math.min(this.ceiling, Math.max(this.minKbps, Math.round(this.ceiling * this.floorRatio)));
+  private floorFor(kind: Signal) {
+    const ratio = kind === 'fila' ? QUEUE_FLOOR_RATIO : LOSS_FLOOR_RATIO;
+    return Math.min(this.ceiling, Math.max(this.minKbps, Math.round(this.ceiling * ratio)));
   }
 
   /** Nova taxa escolhida (troca de preset): começa nela de novo, a rede dirá se precisa baixar. */
@@ -128,7 +146,7 @@ export class BitrateGovernor {
     this.episode = null;
   }
 
-  /** Fila do espectador: RTT agora menos o menor RTT dele no último minuto. */
+  /** Fila do espectador: quanto o RTT passou do menor dele no último minuto (ou do aceitável). */
   private queueOf(now: number, id: string, rtt: number | null): number {
     if (rtt === null || !Number.isFinite(rtt)) return 0;
     const list = (this.rtts.get(id) ?? []).filter((x) => now - x.t <= RTT_WINDOW_MS);
@@ -136,7 +154,16 @@ export class BitrateGovernor {
     this.rtts.set(id, list);
     let min = Infinity;
     for (const x of list) if (x.v < min) min = x.v;
-    return Math.max(0, rtt - min);
+    return Math.max(0, rtt - min, rtt - RTT_OK_MS);
+  }
+
+  private exclusionOf(now: number, id: string) {
+    const e = this.excluded.get(id);
+    if (e && now >= e.until) {
+      this.excluded.delete(id);
+      return null;
+    }
+    return e ?? null;
   }
 
   /**
@@ -146,38 +173,50 @@ export class BitrateGovernor {
    */
   update(now: number, links: LinkSample[], sentKbps: number): GovernorDecision | null {
     const ids = new Set(links.map((l) => l.id));
-    for (const id of [...this.rtts.keys()]) if (!ids.has(id)) this.rtts.delete(id);
-    for (const id of [...this.seen.keys()]) if (!ids.has(id)) this.seen.delete(id);
+    for (const m of [this.rtts, this.seen, this.excluded, this.ignoreMs] as Array<Map<string, unknown>>) {
+      for (const id of [...m.keys()]) if (!ids.has(id)) m.delete(id);
+    }
 
-    let loss = 0;
-    let retx = 0;
-    let queue = 0;
     let backlog = false;
-    let fresh = 0;
+    let backlogId = '';
+    const fresh: LinkScore[] = [];
     for (const l of links) {
-      backlog ||= !!l.backlog;
+      if (l.backlog && !backlog) {
+        backlog = true;
+        backlogId = l.id;
+      }
       const s = this.seen.get(l.id) ?? { since: now };
       this.seen.set(l.id, s);
       const stale = l.reports !== undefined && l.reports === s.reports;
       s.reports = l.reports;
       if (stale || now - s.since < WARMUP_MS) continue;
-      fresh++;
-      if (l.lossPct !== null && Number.isFinite(l.lossPct)) loss = Math.max(loss, l.lossPct);
-      if (l.retxPct != null && Number.isFinite(l.retxPct)) retx = Math.max(retx, l.retxPct);
-      queue = Math.max(queue, this.queueOf(now, l.id, l.rttMs));
+      const loss = l.lossPct !== null && Number.isFinite(l.lossPct) ? l.lossPct : 0;
+      const retx = l.retxPct != null && Number.isFinite(l.retxPct) ? l.retxPct : 0;
+      const queue = this.queueOf(now, l.id, l.rttMs);
+      fresh.push({ id: l.id, loss, retx, queue, perda: Math.max(loss / LOSS_CONGESTED_PCT, retx / RETX_CONGESTED_PCT), fila: queue / QUEUE_CONGESTED_MS });
     }
     // nenhum relatório novo nesta leitura: nada a concluir (nem piorou, nem melhorou)
-    if (!fresh && !backlog) return null;
+    if (!fresh.length && !backlog) return null;
     // leituras ruins só contam como "seguidas" se vierem próximas (relatórios a cada ~1 s)
     if (now - this.lastFresh > STRIKE_GAP_MS) this.strikes = 0;
     this.lastFresh = now;
 
-    // quão ruim está cada sinal (1 = no limite de baixar)
-    const score: Record<Signal, number> = {
-      perda: Math.max(loss / LOSS_CONGESTED_PCT, retx / RETX_CONGESTED_PCT),
-      fila: queue / QUEUE_CONGESTED_MS,
-    };
-    const ignored = (k: Signal) => now < this.ignoreUntil[k];
+    // quem conta para a taxa de todos (o excluído volta a contar se ficar sozinho)
+    let counted = fresh.flatMap((f) => {
+      const e = this.exclusionOf(now, f.id);
+      if (e?.what === 'tudo') return [];
+      return [e?.what === 'perda' ? { ...f, perda: 0, loss: 0, retx: 0 } : f];
+    });
+    if (!counted.length && fresh.length) {
+      for (const f of fresh) if (this.excluded.get(f.id)?.what === 'tudo') this.excluded.delete(f.id);
+      counted = fresh;
+    }
+    const worst = (k: Signal) => counted.reduce<LinkScore | null>((a, b) => (!a || b[k] > a[k] ? b : a), null);
+    const wp = worst('perda');
+    const wq = worst('fila');
+    const loss = Math.max(0, ...counted.map((c) => c.loss));
+    const retx = Math.max(0, ...counted.map((c) => c.retx));
+    const queue = Math.max(0, ...counted.map((c) => c.queue));
     const decision = (capKbps: number, reason: GovernorDecision['reason']): GovernorDecision => ({
       capKbps,
       reason,
@@ -186,52 +225,66 @@ export class BitrateGovernor {
       queueMs: Math.round(queue),
     });
 
-    // no piso: baixar resolveu? se o sinal continua quase igual, desfaz
+    // no piso: baixar resolveu para quem fez baixar? se não, ele deixa de mandar na taxa
     const ep = this.episode;
     if (ep && ep.evalFrom !== null && now >= ep.evalFrom) {
-      ep.sum += score[ep.kind];
-      ep.n++;
-      if (now - ep.evalFrom >= EVAL_MS) {
+      const f = fresh.find((x) => x.id === ep.link);
+      if (!ids.has(ep.link)) this.episode = null; // saiu: a taxa sobe sozinha com a rede limpa
+      else if (f) {
+        ep.sum += f[ep.kind];
+        ep.qsum += f.fila;
+        ep.n++;
+      }
+      if (this.episode && now - ep.evalFrom >= EVAL_MS) {
         this.episode = null;
-        const avg = ep.sum / ep.n;
-        if (avg >= 0.5 && avg >= NO_HELP_RATIO * ep.startScore) {
-          this.ignoreUntil[ep.kind] = now + this.ignoreMs[ep.kind];
-          this.ignoreMs[ep.kind] = Math.min(IGNORE_MAX_MS, this.ignoreMs[ep.kind] * 2);
+        const avg = ep.n ? ep.sum / ep.n : 0;
+        const others = fresh.some((x) => x.id !== ep.link && this.exclusionOf(now, x.id)?.what !== 'tudo');
+        const noHelp = ep.n > 0 && avg >= 0.5 && avg >= NO_HELP_RATIO * ep.startScore;
+        const wifiOnly = ep.kind === 'perda' && ep.qsum / ep.n < 0.4;
+        if (noHelp && (wifiOnly || others)) {
+          const ms = this.ignoreMs.get(ep.link) ?? IGNORE_MS;
+          this.excluded.set(ep.link, { until: now + ms, what: wifiOnly ? 'perda' : 'tudo' });
+          this.ignoreMs.set(ep.link, Math.min(IGNORE_MAX_MS, ms * 2));
           this.strikes = 0;
           this.cleanSince = null;
           if (ep.startCap > this.cap) {
             this.cap = ep.startCap;
             return decision(this.cap, 'sem-efeito');
           }
-        } else {
-          this.ignoreMs[ep.kind] = IGNORE_MS; // ajudou: era banda mesmo
+          return null;
         }
+        if (!noHelp) this.ignoreMs.delete(ep.link); // ajudou: era banda mesmo
       }
     }
 
-    const lossy = (!ignored('perda') && score.perda >= 1) || backlog;
-    const queued = !ignored('fila') && score.fila >= 1;
+    const queued = (wq?.fila ?? 0) >= 1;
+    const lossy = (wp?.perda ?? 0) >= 1 || backlog;
     const congested = lossy || queued;
     // uma leitura ruim isolada (Wi-Fi, um relatório atrasado) não basta: precisa repetir
     this.strikes = congested ? this.strikes + 1 : 0;
     if (congested) {
       this.cleanSince = null;
-      if (this.strikes < CONGESTED_STRIKES || now - this.lastDown < DOWN_SPACING_MS || this.cap <= this.floor) return null;
+      // fila vale mais que perda (perda com fila costuma ser o modem transbordando)
+      const kind: Signal = queued ? 'fila' : 'perda';
+      const floor = this.floorFor(kind);
+      if (this.strikes < CONGESTED_STRIKES || now - this.lastDown < DOWN_SPACING_MS || this.cap <= floor) return null;
       const from = sentKbps > 0 ? Math.min(this.cap, sentKbps) : this.cap;
-      const next = Math.max(this.floor, Math.round(from * DOWN_FACTOR));
+      const next = Math.max(floor, Math.round(from * DOWN_FACTOR));
       this.lastDown = now;
       if (next >= this.cap) return null;
-      const kind: Signal = lossy ? 'perda' : 'fila';
-      // TV Box com fila cheia (backlog) não entra na conta do "não ajudou": lá baixar sempre ajuda
-      this.episode ??= { startCap: this.cap, kind, startScore: backlog && score.perda < 1 ? 0 : score[kind], evalFrom: null, sum: 0, n: 0 };
+      const who = kind === 'fila' ? wq! : wp;
+      if (!this.episode || (kind === 'fila' && this.episode.kind === 'perda')) {
+        // TV Box com fila cheia (backlog) não entra na conta do "não ajudou": lá baixar sempre ajuda
+        const startScore = who && who[kind] >= 1 ? who[kind] : 0;
+        this.episode = { startCap: this.episode?.startCap ?? this.cap, kind, link: who?.id ?? backlogId, startScore, evalFrom: null, sum: 0, qsum: 0, n: 0 };
+      }
       this.cap = next;
-      if (next <= this.floor && this.episode.evalFrom === null) this.episode.evalFrom = now + SETTLE_MS;
+      if (next <= floor && this.episode.evalFrom === null) this.episode.evalFrom = now + SETTLE_MS;
       return decision(next, kind);
     }
 
-    const lossClean = ignored('perda') || (loss < LOSS_CLEAN_PCT && retx < RETX_CLEAN_PCT);
-    const queueClean = ignored('fila') || queue < QUEUE_CLEAN_MS;
-    if (!lossClean || !queueClean) {
+    const clean = loss < LOSS_CLEAN_PCT && retx < RETX_CLEAN_PCT && queue < QUEUE_CLEAN_MS;
+    if (!clean) {
       this.cleanSince = null; // zona cinzenta: segura onde está
       return null;
     }

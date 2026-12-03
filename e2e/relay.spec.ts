@@ -16,6 +16,7 @@ let srv: SignalingServer;
 let relay: Relay;
 let roomPath: string;
 let viewersNow: ViewerStatus[] = [];
+let relayLog: Array<{ event: string; data?: Record<string, unknown> }> = [];
 
 test.beforeEach(async () => {
   srv = await createSignalingServer({ viewerDir, getAllowedOrigins: () => [srv.localOrigin] });
@@ -24,8 +25,9 @@ test.beforeEach(async () => {
     relayOnly: () => false,
     signal: (m) => srv.sendFromHost(m),
     onViewers: (l) => (viewersNow = l),
-    log: () => {},
+    log: (event, data) => relayLog.push({ event, data }),
   });
+  relayLog = [];
   srv.onHostMessage((m) => {
     if (m.type === 'peer-joined') void relay.addViewer(m.viewerId);
     else if (m.type === 'peer-left') relay.removeViewer(m.viewerId);
@@ -258,6 +260,25 @@ test('repetidor: TV Box sem H.264 no WebRTC recebe o vídeo pelo DataChannel (se
   expect(perf.codificador.kbps).toBeGreaterThan(100);
   expect(perf.espectadores.map((e: any) => e.via).sort()).toEqual(['rtp', 'tv-mse']);
   for (const e of perf.espectadores) expect(e.kbps).toBeGreaterThan(50);
+  // o espectador comum conta o que apareceu na tela dele (relatório a cada ~5 s)
+  let tela: any = null;
+  await expect
+    .poll(
+      async () => {
+        const r: any = await relay.perfReport();
+        tela = r.espectadores.find((e: any) => e.via === 'rtp')?.tela ?? tela;
+        return tela?.fps ?? 0;
+      },
+      { timeout: 25_000, intervals: [3000] },
+    )
+    .toBeGreaterThan(5);
+  console.log('tela do espectador:', JSON.stringify(tela));
+  // vídeo do codificador → repetidor: buffer grande e a perda contada no relatório
+  expect(Number(relayLog.find((l) => l.event === 'relay-upstream')?.data?.bufferKB)).toBeGreaterThanOrEqual(4096);
+  const p2: any = await relay.perfReport();
+  expect(typeof p2.codificador.subidaPerdidos).toBe('number');
+  console.log('subida:', p2.codificador.subidaPerdidos, 'perdidos,', p2.codificador.subidaNacks, 'pedidos de reenvio');
+  expect(tela.bufferMs).toBeGreaterThan(0);
   // o áudio continua pelo WebRTC
   await expect.poll(() => tv.evaluate(() => (window as any).__viewer.tracks()[0]?.name)).toBe('Counter-Strike 2');
 

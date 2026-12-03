@@ -3,9 +3,11 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_PRESET,
+  LEGACY_PRESETS,
   MAX_BITRATE_KBPS,
   MIN_BITRATE_KBPS,
   VIDEO_PRESETS,
+  type PresetId,
 } from '@cs/protocol';
 import type { SecretsInput, Settings, SettingsView } from '../shared/api';
 
@@ -50,7 +52,8 @@ export function loadSettings(): Settings {
 
 function sanitize(s: Settings): Settings {
   // Object.hasOwn: evita aceitar chaves herdadas como "toString"
-  const presetId = typeof s.presetId === 'string' && Object.hasOwn(VIDEO_PRESETS, s.presetId) ? s.presetId : DEFAULT_PRESET;
+  const saved = typeof s.presetId === 'string' && Object.hasOwn(LEGACY_PRESETS, s.presetId) ? LEGACY_PRESETS[s.presetId] : s.presetId;
+  const presetId = typeof saved === 'string' && Object.hasOwn(VIDEO_PRESETS, saved) ? (saved as PresetId) : DEFAULT_PRESET;
   const urlList = (v: unknown, re: RegExp) =>
     Array.isArray(v)
       ? v
