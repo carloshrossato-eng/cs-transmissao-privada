@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Check, Copy, Info, Monitor, Pause, Play, Plus, RefreshCw, Settings as SettingsIcon, Square, Users, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, FileText, Info, Monitor, Pause, Play, Plus, RefreshCw, Settings as SettingsIcon, Square, Users, X } from 'lucide-react';
 import { MAX_AUDIO_TRACKS, VIDEO_PRESETS, type PresetId } from '@cs/protocol';
 import type { AudioWindow, SettingsView, SourceInfo } from '../shared/api';
 import { Broadcaster, MIC, type Phase, type Snapshot } from './broadcaster';
@@ -130,6 +130,9 @@ export function App() {
             </span>
           )}
           <span className={`badge ${phase.cls}`}>{phase.text}</span>
+          <button className="btn btn-icon" onClick={() => void window.api.openLogs()} aria-label="Abrir pasta de logs" title="Logs (abre a pasta)">
+            <FileText size={18} />
+          </button>
           <button className="btn btn-icon" onClick={() => setShowSettings(true)} aria-label="Configurações" title="Configurações">
             <SettingsIcon size={18} />
           </button>

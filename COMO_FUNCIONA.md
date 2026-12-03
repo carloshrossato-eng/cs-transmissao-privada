@@ -14,7 +14,7 @@ Um app para Windows que transmite o Counter-Strike 2 ao vivo para **até 5 amigo
 
 - **Uma codificação por espectador, na GPU.** Não há gravação extra rodando em segundo plano (o replay e os clipes foram removidos por pesarem demais).
 - **Fora do jogo, nada é codificado:** com "Só o jogo", ao sair do CS o envio de vídeo para.
-- **Prioridade baixa no Windows:** o app, o túnel e os componentes de áudio rodam "abaixo do normal", então o CS2 sempre tem preferência na CPU.
+- **Prioridade no Windows:** o app, o túnel e os componentes de áudio rodam "abaixo do normal", então o CS2 sempre tem preferência na CPU. A exceção é a parte que captura a janela e codifica na placa de vídeo, que fica "acima do normal": ela quase não usa CPU, e com prioridade baixa perdia a vez na placa de vídeo para o jogo, fazendo a transmissão pular quadros.
 - **App minimizado não redesenha a tela,** e as estatísticas são lidas a cada 2 s.
 - **Cada espectador a mais custa uma codificação na GPU e ~8 Mbps de upload** (em 1080p30). Se perder FPS com vários amigos, use 720p · 30 FPS.
 
@@ -106,7 +106,7 @@ Existem dois caminhos.
 - **O seu IP:**
   - Em conexão direta, o amigo consegue ver o seu IP; isso é natural do P2P.
   - Com TURN configurado, a opção **"Ocultar meu IP"** esconde o IP.
-- **Logs:** ficam em `%APPDATA%\cs-transmissao-privada\app.log`, sem tokens e sem o link completo.
+- **Logs:** o botão **Logs** no topo do app abre a pasta. Ficam em `%APPDATA%\cs-transmissao-privada\logs\<ano-mês-dia>\<hora de abertura>.log`: um arquivo por abertura, guardados por 30 dias, sem tokens e sem o link completo.
 
 ## Onde estão as coisas
 

@@ -73,4 +73,4 @@ A chave que assina o APK fica fora do repositório (`ANDROID_TOOLS\cs-tv.keystor
 - **O túnel não abre e o cloudflared fecha na hora:** se existir `%USERPROFILE%\.cloudflared\config.yml`, renomeie-o, porque Quick Tunnels não funcionam com ele.
 - **Imagem preta:** use “Tela cheia em janela” no CS2 ou capture o monitor.
 - **“Codificação por CPU”:** atualize o driver de vídeo ou use 720p30.
-- **Logs:** ficam em `%APPDATA%\cs-transmissao-privada\app.log`, sem tokens nem links completos.
+- **Logs:** o botão **Logs** (ícone de documento no topo do app) abre a pasta. Ficam em `%APPDATA%\cs-transmissao-privada\logs\<ano-mês-dia>\<hora de abertura>.log`: um arquivo por abertura do app, guardados por 30 dias, sem tokens nem links completos. Durante a transmissão, a linha `perf` (a cada 10 s) mostra onde o FPS se perde (captura → codificador → rede); no fim sai um `resumo-transmissao`.

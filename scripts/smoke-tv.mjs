@@ -7,7 +7,7 @@
 //   ADB (opcional) = caminho do adb.exe (padrão E:\android-tools\sdk\platform-tools\adb.exe)
 import { _electron as electron, chromium } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { root } from './aliases.mjs';
@@ -29,8 +29,20 @@ const tvShot = (name) => {
 };
 
 execFileSync(adb, ['forward', 'tcp:18723', 'tcp:8723']);
-const appLog = path.join(process.env.APPDATA ?? '', 'cs-transmissao-privada', 'app.log');
-const logStart = existsSync(appLog) ? statSync(appLog).size : 0;
+// Log do app: logs/<ano-mês-dia>/<hora>.log, um arquivo por abertura; vale o mais recente
+const logsRoot = path.join(process.env.APPDATA ?? '', 'cs-transmissao-privada', 'logs');
+const newestLog = () => {
+  try {
+    const day = readdirSync(logsRoot).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().at(-1);
+    const dir = day && path.join(logsRoot, day);
+    const files = dir ? readdirSync(dir).filter((f) => f.endsWith('.log')).map((f) => path.join(dir, f)) : [];
+    return files.sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs).at(-1) ?? '';
+  } catch {
+    return '';
+  }
+};
+const logBefore = newestLog();
+const logStart = logBefore && existsSync(logBefore) ? statSync(logBefore).size : 0;
 
 // 1. Janela de teste com animação e um tom baixo
 // SMOKE_4X3=1: janela de teste quase quadrada, para conferir a opção 'Esticar imagem 4:3' da TV
@@ -100,8 +112,9 @@ try {
 
   // 4. Espera a TV entrar (o app grava "viewer-joined" no log)
   const joined = async () => {
-    const txt = await readFile(appLog, 'utf8').catch(() => '');
-    return txt.slice(logStart).includes('viewer-joined');
+    const f = newestLog();
+    const txt = f ? await readFile(f, 'utf8').catch(() => '') : '';
+    return txt.slice(f === logBefore ? logStart : 0).includes('viewer-joined');
   };
   let ok = false;
   for (let i = 0; i < 90 && !(ok = await joined()); i++) {

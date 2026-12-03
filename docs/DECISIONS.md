@@ -23,3 +23,5 @@
 | 19 | Electron fuses: RunAsNode, NODE_OPTIONS e `--inspect` desligados; OnlyLoadAppFromAsar ligado | Impede usar o executável para rodar código arbitrário |
 | 20 | Opção "Ocultar meu IP" (`iceTransportPolicy: relay`) quando há TURN | Em P2P o espectador vê o IP do transmissor; com TURN dá para esconder |
 | 21 | zod 4.6.7 (corrige GHSA-mrhx-c7xc-m3w5) e ferramentas atualizadas | `npm audit --omit=dev`: 0 vulnerabilidades. Restam 7 alertas só no ferramental de build (tar/minimatch do electron-builder), que não vão no app |
+| 22 | Processo de GPU do app em prioridade **acima do normal** (janela normal, resto abaixo) | Medido em 2026-12-02: com tudo "abaixo do normal", a captura entregava 14–22 FPS (de 30) com o PC ocupado; ela sozinha, fora do app, dá 30/30 e 60/60. A prioridade do processo pesa na fila da GPU, e o processo de GPU usa ~0,3% de CPU. Ainda falta confirmar em partida de CS2 (comparar `capturaFps` na linha `perf`) |
+| 23 | Log em `logs/<ano-mês-dia>/<hora>.log`, escrita assíncrona, 30 dias | Um arquivo por abertura do app, fácil de achar e mandar; sem escrita síncrona no processo que repassa o vídeo |

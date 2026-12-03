@@ -78,6 +78,36 @@ export interface RelayViewer {
   state: 'connecting' | 'live' | 'unstable' | 'reconnecting';
 }
 
+/**
+ * Contadores acumulados do lado do app (captura → codificador), enviados ao processo
+ * principal a cada 2 s para a linha "perf" do log. Separa "a captura entrega poucos quadros"
+ * de "o codificador descarta quadros".
+ */
+export interface EncoderCounters {
+  /** Quadros entregues pela captura ao WebRTC (media-source.frames). */
+  sourceFrames: number;
+  /** Quadros que a captura gerou / descartou antes de entregar (MediaStreamTrack.stats), se houver. */
+  trackTotal: number | null;
+  trackDiscarded: number | null;
+  framesEncoded: number;
+  framesSent: number;
+  keyFramesEncoded: number;
+  hugeFramesSent: number;
+  /** Segundos acumulados. */
+  totalEncodeTime: number;
+  bytesSent: number;
+  /** Segundos acumulados em cada motivo de limitação do codificador. */
+  limitCpu: number;
+  limitBandwidth: number;
+  limitOther: number;
+  limitReason: string;
+  resolutionChanges: number;
+  width: number;
+  height: number;
+  targetKbps: number;
+  encoder: string;
+}
+
 export interface SenderApi {
   appInfo(): Promise<{ version: string; audioSupported: boolean }>;
   listSources(): Promise<SourceInfo[]>;
@@ -101,6 +131,12 @@ export interface SenderApi {
   saveSettings(s: Partial<Settings>, secrets?: SecretsInput): Promise<SettingsView>;
   copyText(text: string): Promise<void>;
   setCapturing(on: boolean): void;
+  /** Contadores do codificador para a medição de desempenho (log). */
+  reportEncoder(c: EncoderCounters): void;
+  /** Grava um evento da janela no log (só nomes conhecidos; valores simples). */
+  logEvent(event: string, data?: Record<string, string | number | boolean | null>): void;
+  /** Abre a pasta de logs com o arquivo desta abertura do app selecionado. */
+  openLogs(): Promise<void>;
   /** Janela em primeiro plano mudou (para o modo "só o jogo"). */
   onFocus(cb: (f: { pid: number; title: string }) => void): () => void;
 }

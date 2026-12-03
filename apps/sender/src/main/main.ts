@@ -10,20 +10,23 @@ import {
   session,
   Tray,
   Menu,
+  screen,
+  shell,
 } from 'electron';
-import { constants as osConstants, cpus, setPriority } from 'node:os';
+import { constants as osConstants, cpus, freemem, release as osRelease, setPriority, totalmem } from 'node:os';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import path from 'node:path';
-import { existsSync, appendFileSync, statSync, renameSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { existsSync, writeFileSync, rmSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { ControlMessageSchema, MAX_AUDIO_TRACKS, MAX_VIEWERS, parseMessage, type IceServer } from '@cs/protocol';
+import { ControlMessageSchema, MAX_AUDIO_TRACKS, MAX_VIEWERS, parseMessage, VIDEO_PRESETS, type IceServer } from '@cs/protocol';
 import { createSignalingServer, createTurnCredentials, type SignalingServer } from '@cs/signaling';
 import { cleanupStaleTunnel, startTunnel, TunnelError, type Tunnel, type TunnelConfig } from '@cs/tunnel';
-import type { AudioEvent, Result, SessionInfo, SourceInfo } from '../shared/api';
+import type { AudioEvent, EncoderCounters, Result, SessionInfo, SourceInfo } from '../shared/api';
 import { loadSecrets, loadSettings, saveSettings, view } from './settings';
 import { AudioCapture, FocusWatcher } from './audio';
 import { Relay } from './relay';
+import { Logger } from './logger';
 
 /* ---------------- Flags do Chromium (antes do ready) ---------------- */
 
@@ -70,17 +73,50 @@ const audioHelperPath = binDir
 
 /* ---------------- Log local (sem dados sensíveis) ---------------- */
 
-const logFile = () => path.join(app.getPath('userData'), 'app.log');
+// Pasta por dia, um arquivo por abertura do app (ver logger.ts)
+let logger: Logger | null = null;
 function log(event: string, data?: Record<string, unknown>) {
-  const line = `${new Date().toISOString()} ${event}${data ? ' ' + JSON.stringify(data) : ''}\n`;
+  logger ??= new Logger(app.getPath('userData'), !app.isPackaged);
+  logger.write(event, data);
+}
+
+/** Cabeçalho do arquivo de log: o PC e as configurações (sem segredos), para comparar máquinas. */
+async function logAppStart() {
+  const s = loadSettings();
+  const gpus: Array<Record<string, unknown>> = [];
   try {
-    const f = logFile();
-    if (existsSync(f) && statSync(f).size > 1_000_000) renameSync(f, f + '.1');
-    appendFileSync(f, line);
+    const info: any = await app.getGPUInfo('complete');
+    for (const g of info?.gpuDevice ?? []) {
+      gpus.push({ nome: g.deviceString || undefined, fabricante: g.vendorId, driver: g.driverVersion, ativa: !!g.active });
+    }
   } catch {
-    /* ignora */
+    /* sem informação da GPU */
   }
-  if (!app.isPackaged) process.stdout.write(line);
+  log('app-start', {
+    versao: app.getVersion(),
+    electron: process.versions.electron,
+    chrome: process.versions.chrome,
+    windows: osRelease(),
+    cpu: cpus()[0]?.model?.trim(),
+    nucleos: cpus().length,
+    ramGB: Math.round(totalmem() / 1024 ** 3),
+    gpus,
+    telas: screen.getAllDisplays().map((d) => ({
+      px: `${Math.round(d.size.width * d.scaleFactor)}x${Math.round(d.size.height * d.scaleFactor)}`,
+      escala: d.scaleFactor,
+      hz: d.displayFrequency,
+      principal: d.id === screen.getPrimaryDisplay().id,
+    })),
+    config: {
+      preset: s.presetId,
+      kbps: s.maxBitrateKbps,
+      tunel: s.tunnelProvider,
+      turn: s.turnMode,
+      ocultarIp: s.forceRelay,
+      soJogo: s.gameOnly,
+      microfone: s.sendMic,
+    },
+  });
 }
 /* ---------------- Medição de desempenho (linha "perf" a cada 10 s durante a transmissão) ---------------- */
 
@@ -89,12 +125,84 @@ const loopDelay = monitorEventLoopDelay({ resolution: 20 });
 let perfTimer: NodeJS.Timeout | undefined;
 const PROC_NAMES: Record<string, string> = { Browser: 'principal', Tab: 'tela', GPU: 'gpu' };
 
+/** Últimos contadores de captura/codificação vindos da janela do app, e os do relatório anterior. */
+let encNow: EncoderCounters | null = null;
+let encPrev: EncoderCounters | null = null;
+
+/** Valida o que vem do renderer (só números finitos e textos curtos). */
+function parseEncoderCounters(raw: unknown): EncoderCounters | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const n = (k: string) => (typeof o[k] === 'number' && Number.isFinite(o[k]) ? (o[k] as number) : 0);
+  const nn = (k: string) => (typeof o[k] === 'number' && Number.isFinite(o[k]) ? (o[k] as number) : null);
+  const t = (k: string) => (typeof o[k] === 'string' ? (o[k] as string).slice(0, 120) : '');
+  return {
+    sourceFrames: n('sourceFrames'),
+    trackTotal: nn('trackTotal'),
+    trackDiscarded: nn('trackDiscarded'),
+    framesEncoded: n('framesEncoded'),
+    framesSent: n('framesSent'),
+    keyFramesEncoded: n('keyFramesEncoded'),
+    hugeFramesSent: n('hugeFramesSent'),
+    totalEncodeTime: n('totalEncodeTime'),
+    bytesSent: n('bytesSent'),
+    limitCpu: n('limitCpu'),
+    limitBandwidth: n('limitBandwidth'),
+    limitOther: n('limitOther'),
+    limitReason: t('limitReason'),
+    resolutionChanges: n('resolutionChanges'),
+    width: n('width'),
+    height: n('height'),
+    targetKbps: n('targetKbps'),
+    encoder: t('encoder'),
+  };
+}
+
+/**
+ * Onde o FPS se perde, do lado de quem transmite (por segundo, desde o relatório anterior):
+ * captura gerou → captura entregou → codificador codificou → enviado ao repetidor.
+ */
+function encoderReport(dt: number): Record<string, unknown> | null {
+  const c = encNow;
+  if (!c) return null;
+  const p = encPrev && encPrev.framesEncoded <= c.framesEncoded ? encPrev : null; // nova conexão zera os contadores
+  encPrev = c;
+  if (!p) return { primeiraLeitura: true, encoder: c.encoder };
+  const d = (k: keyof EncoderCounters) => (c[k] as number) - (p[k] as number);
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const encoded = d('framesEncoded');
+  const out: Record<string, unknown> = {
+    capturaFps: c.trackTotal !== null && p.trackTotal !== null ? r1((c.trackTotal - p.trackTotal) / dt) : null,
+    capturaDescartadosFps: c.trackDiscarded !== null && p.trackDiscarded !== null ? r1((c.trackDiscarded - p.trackDiscarded) / dt) : null,
+    entregueFps: r1(d('sourceFrames') / dt),
+    codificadoFps: r1(encoded / dt),
+    enviadoFps: r1(d('framesSent') / dt),
+    msPorQuadro: encoded ? r1((d('totalEncodeTime') * 1000) / encoded) : null,
+    kbps: Math.round((d('bytesSent') * 8) / dt / 1000),
+    alvoKbps: c.targetKbps,
+    chaves: d('keyFramesEncoded'),
+    enormes: d('hugeFramesSent'),
+    // % do intervalo em que o codificador estava limitado por CPU / banda / outro
+    limitado: { cpu: Math.round((d('limitCpu') / dt) * 100), banda: Math.round((d('limitBandwidth') / dt) * 100), outro: Math.round((d('limitOther') / dt) * 100), agora: c.limitReason },
+    trocasResolucao: d('resolutionChanges'),
+    res: `${c.width}x${c.height}`,
+    encoder: c.encoder,
+  };
+  return out;
+}
+
 function startPerf(r: Relay) {
   stopPerf();
+  encNow = null;
+  encPrev = null;
+  let lastAt = Date.now();
+  let sysPrev = cpuTimes();
+  const fpsAlvo = VIDEO_PRESETS[loadSettings().presetId]?.fps ?? 30;
+  summary = { inicio: Date.now(), fpsAlvo, n: 0, captura: 0, nCaptura: 0, codificado: 0, abaixo: 0, kbps: 0, cpuLimitado: 0, sistemaCpu: 0, sistemaMax: 0, atrasoMax: 0, espectadoresMax: 0, perdaMax: 0, chaves: 0 };
   app.getAppMetrics(); // a 1ª leitura de CPU sempre vem zerada
   loopDelay.reset();
   loopDelay.enable();
-  log('perf-start', { nucleos: cpus().length, intervaloS: PERF_MS / 1000 });
+  log('perf-start', { nucleos: cpus().length, intervaloS: PERF_MS / 1000, fpsAlvo });
   perfTimer = setInterval(() => {
     // CPU em % de UM núcleo (100 = um núcleo inteiro), somada por tipo de processo
     const cpu: Record<string, number> = {};
@@ -102,22 +210,105 @@ function startPerf(r: Relay) {
       const k = PROC_NAMES[m.type] ?? 'outros';
       cpu[k] = Math.round(((cpu[k] ?? 0) + m.cpu.percentCPUUsage) * 10) / 10;
     }
+    // PC inteiro (jogo incluso): % de todos os núcleos ocupados e RAM livre
+    const sysNow = cpuTimes();
+    const sistemaCpu = sysNow.total > sysPrev.total ? Math.round(100 - ((sysNow.idle - sysPrev.idle) / (sysNow.total - sysPrev.total)) * 100) : null;
+    sysPrev = sysNow;
+    const pc = { cpuPct: sistemaCpu, ramLivreGB: Math.round((freemem() / 1024 ** 3) * 10) / 10 };
     // atraso do processo principal (onde o repetidor roda): alto = repasse engasgando
     const atrasoMs = { p99: Math.round(loopDelay.percentile(99) / 1e5) / 10, max: Math.round(loopDelay.max / 1e5) / 10 };
     loopDelay.reset();
+    const now = Date.now();
+    const app_ = encoderReport(Math.max(0.001, (now - lastAt) / 1000));
+    lastAt = now;
     void r
       .perfReport()
       .then((rep) => {
-        if (relay === r) log('perf', { cpu, atrasoMs, ...rep });
+        if (relay !== r) return;
+        log('perf', { pc, cpu, atrasoMs, app: app_, ...rep });
+        addToSummary(pc.cpuPct, atrasoMs.max, app_, rep);
       })
       .catch(() => {});
   }, PERF_MS);
+}
+
+/** Soma dos tempos de todos os núcleos (para a CPU do PC inteiro). Barato: lê contadores do sistema. */
+function cpuTimes() {
+  let idle = 0;
+  let total = 0;
+  for (const c of cpus()) {
+    idle += c.times.idle;
+    total += c.times.idle + c.times.user + c.times.sys + c.times.irq + c.times.nice;
+  }
+  return { idle, total };
+}
+
+/** Acumulado da transmissão, para o resumo no fim (uma linha só para comparar sessões). */
+let summary: {
+  inicio: number;
+  fpsAlvo: number;
+  n: number;
+  captura: number;
+  nCaptura: number;
+  codificado: number;
+  abaixo: number;
+  kbps: number;
+  cpuLimitado: number;
+  sistemaCpu: number;
+  sistemaMax: number;
+  atrasoMax: number;
+  espectadoresMax: number;
+  perdaMax: number;
+  chaves: number;
+} | null = null;
+
+function addToSummary(sistemaCpu: number | null, atrasoMax: number, a: Record<string, unknown> | null, rep: Record<string, unknown>) {
+  const s = summary;
+  if (!s || !a || typeof a.codificadoFps !== 'number') return; // primeira leitura ou sem vídeo
+  s.n++;
+  if (typeof a.capturaFps === 'number') {
+    s.captura += a.capturaFps;
+    s.nCaptura++;
+  }
+  s.codificado += a.codificadoFps;
+  if (a.codificadoFps < s.fpsAlvo * 0.85) s.abaixo++;
+  s.kbps += Number(a.kbps) || 0;
+  s.cpuLimitado += Number((a.limitado as any)?.cpu) || 0;
+  s.chaves += Number(a.chaves) || 0;
+  if (sistemaCpu !== null) {
+    s.sistemaCpu += sistemaCpu;
+    s.sistemaMax = Math.max(s.sistemaMax, sistemaCpu);
+  }
+  s.atrasoMax = Math.max(s.atrasoMax, atrasoMax);
+  const viewers = (rep.espectadores as Array<Record<string, unknown>>) ?? [];
+  s.espectadoresMax = Math.max(s.espectadoresMax, viewers.length);
+  for (const v of viewers) if (typeof v.perdaPct === 'number') s.perdaMax = Math.max(s.perdaMax, v.perdaPct);
 }
 
 function stopPerf() {
   clearInterval(perfTimer);
   perfTimer = undefined;
   loopDelay.disable();
+  const s = summary;
+  summary = null;
+  if (!s) return;
+  const avg = (v: number, n: number) => (n ? Math.round((v / n) * 10) / 10 : null);
+  log('resumo-transmissao', {
+    minutos: Math.round((Date.now() - s.inicio) / 6000) / 10,
+    fpsAlvo: s.fpsAlvo,
+    capturaFpsMedio: avg(s.captura, s.nCaptura),
+    codificadoFpsMedio: avg(s.codificado, s.n),
+    // % dos intervalos de 10 s com FPS codificado abaixo de 85% do alvo
+    tempoComFpsBaixoPct: s.n ? Math.round((s.abaixo / s.n) * 100) : null,
+    kbpsMedio: avg(s.kbps, s.n),
+    codificadorLimitadoPorCpuPct: avg(s.cpuLimitado, s.n),
+    cpuDoPcMedia: avg(s.sistemaCpu, s.n),
+    cpuDoPcMax: s.sistemaMax,
+    atrasoPrincipalMaxMs: s.atrasoMax,
+    espectadoresMax: s.espectadoresMax,
+    perdaMaxPct: s.perdaMax,
+    quadrosChave: s.chaves,
+  });
 }
 
 process.on('uncaughtException', (e) => log('uncaught', { message: e.message }));
@@ -583,19 +774,31 @@ function setupTray() {
 /* ---------------- Prioridade baixa (o jogo vem primeiro) ---------------- */
 
 /**
- * Coloca todos os processos do app (e os helpers) em prioridade "abaixo do normal",
- * para o Windows sempre dar preferência ao CS2 quando a CPU apertar.
+ * Prioridades dos processos do app, para o CS2 vir primeiro sem a transmissão travar:
+ *
+ * - processo de GPU (captura da janela + codificador da placa): ACIMA do normal. Ele usa
+ *   ~0,3% de CPU, então não tira nada do jogo; mas no Windows a prioridade do processo também
+ *   pesa na fila da placa de vídeo, e "abaixo do normal" fazia a captura perder a vez para o
+ *   jogo e pular quadros (a captura caía para ~14–22 FPS com o CS2 aberto).
+ * - janela do app (onde roda o envio WebRTC): normal (também usa <1% de CPU).
+ * - o resto (processo principal, túnel, helpers): abaixo do normal.
  */
+let priorityLogged = false;
 function lowerPriority() {
-  const below = osConstants.priority.PRIORITY_BELOW_NORMAL;
-  const pids = new Set<number>([process.pid, ...app.getAppMetrics().map((m) => m.pid)]);
-  for (const t of liveTunnels) if (t.pid) pids.add(t.pid);
-  for (const pid of pids) {
+  const { PRIORITY_BELOW_NORMAL: below, PRIORITY_NORMAL: normal, PRIORITY_ABOVE_NORMAL: above } = osConstants.priority;
+  const want = new Map<number, number>([[process.pid, below]]);
+  for (const m of app.getAppMetrics()) want.set(m.pid, m.type === 'GPU' ? above : m.type === 'Tab' ? normal : below);
+  for (const t of liveTunnels) if (t.pid) want.set(t.pid, below);
+  for (const [pid, prio] of want) {
     try {
-      setPriority(pid, below);
+      setPriority(pid, prio);
     } catch {
       /* processo já saiu */
     }
+  }
+  if (!priorityLogged) {
+    priorityLogged = true;
+    log('prioridades', { gpu: 'acima-do-normal', janela: 'normal', resto: 'abaixo-do-normal' });
   }
 }
 /** Só aceita IPC vindo da nossa página (app://bundle), no frame principal da nossa janela. */
@@ -612,7 +815,21 @@ function handle(channel: string, fn: Handler) {
     return fn(e, ...args);
   });
 }
-const SECRET_KEYS = ['namedToken', 'turnCredential', 'turnSecret'] as const;
+/** Eventos que a janela do app pode gravar no log. */
+const RENDERER_EVENTS = new Set(['captura-iniciada', 'captura-mudou', 'captura-parada', 'codificador', 'aviso']);
+/** Só um nível, chaves curtas, números/booleanos e textos curtos (nada de objetos arbitrários no log). */
+function sanitizeLogData(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw).slice(0, 24)) {
+    if (!/^[a-zA-Z]{1,32}$/.test(k)) continue;
+    if (typeof v === 'number' && Number.isFinite(v)) out[k] = Math.round(v * 100) / 100;
+    else if (typeof v === 'boolean') out[k] = v;
+    else if (typeof v === 'string') out[k] = v.replace(/https?:\/\/\S+/g, '[link]').slice(0, 160);
+  }
+  return out;
+}
+const SECRET_KEYS =['namedToken', 'turnCredential', 'turnSecret'] as const;
 
 function registerIpc() {
   handle('app:info', () => ({ version: app.getVersion(), audioSupported: audioProbe.available }));
@@ -628,6 +845,22 @@ function registerIpc() {
     if (typeof sdp !== 'string' || sdp.length > 64 * 1024) throw new Error('oferta inválida');
     const clamp = (v: unknown, d: number) => Math.min(30000, Math.max(500, Math.round(Number(v) || d)));
     return relay.connectUpstream(sdp, clamp(targetKbps, 6000), clamp(maxKbps, 8000));
+  });
+  // Botão "Logs": abre a pasta com o arquivo desta abertura do app já selecionado
+  handle('logs:open', () => {
+    log('logs-aberto');
+    logger ??= new Logger(app.getPath('userData'), !app.isPackaged);
+    shell.showItemInFolder(logger.file);
+  });
+  // Eventos da janela do app (captura, codificador, avisos): só nomes conhecidos e valores simples
+  ipcMain.on('log:event', (e, event: unknown, data: unknown) => {
+    if (!trusted(e) || typeof event !== 'string' || !RENDERER_EVENTS.has(event)) return;
+    log(event, sanitizeLogData(data));
+  });
+  ipcMain.on('perf:encoder', (e, raw: unknown) => {
+    if (!trusted(e) || !relay) return;
+    const c = parseEncoderCounters(raw);
+    if (c) encNow = c;
   });
   ipcMain.on('relay:control', (e, raw: unknown) => {
     if (!trusted(e)) return;
@@ -682,6 +915,7 @@ function registerIpc() {
 /* ---------------- Inicialização ---------------- */
 
 app.whenReady().then(async () => {
+  void logAppStart().catch(() => {});
   await cleanupStaleTunnel(pidFile()).then((killed) => killed && log('stale-tunnel-killed'));
 
   protocol.handle('app', (req) => {
@@ -742,6 +976,10 @@ app.on('before-quit', (e) => {
   quitting = true;
   void endSession()
     .then(shutdownInfra)
+    .then(() => {
+      log('app-fechado');
+      return logger?.close();
+    })
     .finally(() => app.quit());
 });
 app.on('window-all-closed', () => app.quit());

@@ -1,6 +1,6 @@
 import { MAX_AUDIO_TRACKS, VIDEO_PRESETS, type ControlMessage, type PresetId, type ServerToHost } from '@cs/protocol';
 import { applyEncodingTarget, isHardwareEncoder, sampleVideoStats, type StatsSample } from '@cs/webrtc-core';
-import type { RelayViewer } from '../shared/api';
+import type { EncoderCounters, RelayViewer } from '../shared/api';
 import { AudioHub } from './game-audio';
 
 export type Phase = 'idle' | 'starting' | 'waiting' | 'live' | 'error';
@@ -166,6 +166,8 @@ export class Broadcaster {
     }
   };
   notice(n: Notice) {
+    // grava no log só quando o aviso aparece (não a cada repetição)
+    if (!this.snap.notices.some((x) => x.id === n.id)) window.api.logEvent('aviso', { id: n.id, tipo: n.kind, texto: n.text });
     this.set({ notices: [...this.snap.notices.filter((x) => x.id !== n.id), n] });
   }
   dismiss(id: string) {
@@ -249,10 +251,12 @@ export class Broadcaster {
     this.stream = stream;
     this.videoTrack = track;
     window.api.setCapturing(true);
+    window.api.logEvent('captura-iniciada', captureInfo(track, this.preset, this.maxBitrateKbps));
     void this.checkBlackFrames(track);
   }
 
   private stopCapture() {
+    if (this.videoTrack) window.api.logEvent('captura-parada');
     this.videoTrack?.stop();
     this.stream?.getTracks().forEach((t) => t.stop());
     this.videoTrack = null;
@@ -345,6 +349,7 @@ export class Broadcaster {
       await this.videoTrack
         .applyConstraints({ width: { max: p.width }, height: { max: p.height }, frameRate: { ideal: p.fps, max: p.fps } })
         .catch(() => {});
+      window.api.logEvent('captura-mudou', captureInfo(this.videoTrack, preset, maxBitrateKbps));
     }
     await this.applyParams();
   }
@@ -557,15 +562,29 @@ export class Broadcaster {
 
   /* ---------- estatísticas ---------- */
 
+  private reportEncoder(report: RTCStatsReport) {
+    try {
+      const c = encoderCounters(report, this.videoTrack);
+      if (c) window.api.reportEncoder(c);
+    } catch {
+      /* medição nunca derruba a transmissão */
+    }
+  }
+
   private startStats() {
     clearInterval(this.statsTimer);
     this.statsTimer = window.setInterval(async () => {
       const up = this.up;
       if (!up?.ready) return;
-      const s = sampleVideoStats(await up.pc.getStats(), 'out', up.lastSample);
+      const report = await up.pc.getStats();
+      this.reportEncoder(report);
+      const s = sampleVideoStats(report, 'out', up.lastSample);
       if (!s) return;
       up.lastSample = s;
       const hw = s.encoderImplementation ? isHardwareEncoder(s) : this.snap.hardwareEncoder;
+      if (s.encoderImplementation && s.encoderImplementation !== this.snap.encoderImplementation) {
+        window.api.logEvent('codificador', { nome: s.encoderImplementation, hardware: hw });
+      }
       this.set({ stats: s, hardwareEncoder: hw, encoderImplementation: s.encoderImplementation ?? this.snap.encoderImplementation });
       if (hw === false && !this.snap.paused && !this.snap.away) {
         this.notice({
@@ -576,6 +595,57 @@ export class Broadcaster {
       } else if (hw) this.dismiss('cpu-encoder');
     }, 2000);
   }
+}
+
+/** O que a captura realmente entregou (pode diferir do preset: janela menor, monitor 16:10…). */
+function captureInfo(track: MediaStreamTrack, preset: PresetId, kbps: number) {
+  const s = track.getSettings() as MediaTrackSettings & { displaySurface?: string };
+  return {
+    preset,
+    kbps,
+    tipo: s.displaySurface ?? '',
+    largura: s.width ?? 0,
+    altura: s.height ?? 0,
+    fps: s.frameRate ?? 0,
+  };
+}
+
+/**
+ * Contadores acumulados de captura e codificação (para a linha "perf" do log no processo principal).
+ * Comparando quadros da captura × codificados × enviados dá para saber onde o FPS se perde.
+ */
+function encoderCounters(report: RTCStatsReport, track: MediaStreamTrack | null): EncoderCounters | null {
+  let out: any;
+  let src: any;
+  report.forEach((s: any) => {
+    if (s.type === 'outbound-rtp' && s.kind === 'video') out = s;
+    else if (s.type === 'media-source' && s.kind === 'video') src = s;
+  });
+  if (!out) return null;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const lim = out.qualityLimitationDurations ?? {};
+  // MediaStreamTrack.stats (Chromium 121+): quadros gerados e descartados pela própria captura
+  const ts = (track as any)?.stats;
+  return {
+    sourceFrames: num(src?.frames),
+    trackTotal: typeof ts?.totalFrames === 'number' ? ts.totalFrames : null,
+    trackDiscarded: typeof ts?.discardedFrames === 'number' ? ts.discardedFrames : null,
+    framesEncoded: num(out.framesEncoded),
+    framesSent: num(out.framesSent),
+    keyFramesEncoded: num(out.keyFramesEncoded),
+    hugeFramesSent: num(out.hugeFramesSent),
+    totalEncodeTime: num(out.totalEncodeTime),
+    bytesSent: num(out.bytesSent),
+    limitCpu: num(lim.cpu),
+    limitBandwidth: num(lim.bandwidth),
+    limitOther: num(lim.other),
+    limitReason: String(out.qualityLimitationReason ?? ''),
+    resolutionChanges: num(out.qualityLimitationResolutionChanges),
+    width: num(out.frameWidth),
+    height: num(out.frameHeight),
+    targetKbps: Math.round(num(out.targetBitrate) / 1000),
+    encoder: String(out.encoderImplementation ?? ''),
+  };
 }
 
 /** Espera os candidatos ICE locais (loopback é instantâneo; teto de 2 s). */

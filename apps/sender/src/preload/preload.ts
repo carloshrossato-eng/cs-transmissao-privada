@@ -34,6 +34,9 @@ const api: SenderApi = {
   saveSettings: (s, secrets) => ipcRenderer.invoke('settings:save', s, secrets),
   copyText: (text) => ipcRenderer.invoke('clipboard:write', text),
   setCapturing: (on) => ipcRenderer.send('capture:state', on),
+  reportEncoder: (c) => ipcRenderer.send('perf:encoder', c),
+  logEvent: (event, data) => ipcRenderer.send('log:event', event, data),
+  openLogs: () => ipcRenderer.invoke('logs:open'),
   onFocus: (cb) => on('focus:changed', cb),
 };
 

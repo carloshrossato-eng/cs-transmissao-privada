@@ -73,6 +73,11 @@ for (let i = 0; i < 30; i++) {
 }
 log('estado do espectador:', state, `(${Math.round((Date.now() - t0) / 1000)} s)`);
 await new Promise((r) => setTimeout(r, 6000)); // deixa a taxa subir
+// FPS da própria janela de teste: se ela desenha menos que o preset, a captura não tem como entregar mais
+const patternFps = await pattern.evaluate(
+  () => new Promise((r) => { let n = 0; const t = performance.now(); (function c() { n++; if (performance.now() - t < 2000) requestAnimationFrame(c); else r(n / 2); })(); }),
+);
+log('janela de teste desenhando a', patternFps, 'fps');
 const video = await viewer.evaluate(() => {
   const v = document.getElementById('video');
   return { w: v.videoWidth, h: v.videoHeight, t: v.currentTime.toFixed(1) };
