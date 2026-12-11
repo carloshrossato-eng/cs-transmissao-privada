@@ -565,6 +565,8 @@ export class Broadcaster {
   private async setAway(away: boolean) {
     if (away === this.snap.away) return;
     this.set({ away });
+    // sem isto, o log mostra captura/codificador em 0 e parece defeito (foi o caso de 11/12, 18:41)
+    window.api.logEvent(away ? 'fora-do-jogo' : 'no-jogo');
     if (this.snap.paused) return;
     // sem vídeo saindo, o codificador fica parado (nada é codificado fora do jogo)
     await this.up?.video.replaceTrack(this.outgoingVideo());
