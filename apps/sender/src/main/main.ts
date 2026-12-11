@@ -180,6 +180,14 @@ const PROC_NAMES: Record<string, string> = { Browser: 'principal', Tab: 'tela', 
 let encNow: EncoderCounters | null = null;
 let encPrev: EncoderCounters | null = null;
 
+/**
+ * "Só o jogo": a janela ativa não é o jogo, então nada é codificado de propósito.
+ * Marcado na linha "perf" e fora das médias do resumo (antes parecia captura travada).
+ */
+let foraDoJogo = false;
+/** Esteve fora do jogo em algum momento do intervalo atual da linha "perf". */
+let foraDoJogoNoIntervalo = false;
+
 /** Valida o que vem do renderer (só números finitos e textos curtos). */
 function parseEncoderCounters(raw: unknown): EncoderCounters | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -250,7 +258,9 @@ function startPerf(r: Relay) {
   let lastAt = Date.now();
   let sysPrev = cpuTimes();
   const fpsAlvo = VIDEO_PRESETS[loadSettings().presetId]?.fps ?? 30;
-  summary = { inicio: Date.now(), fpsAlvo, n: 0, captura: 0, nCaptura: 0, codificado: 0, abaixo: 0, kbps: 0, cpuLimitado: 0, sistemaCpu: 0, sistemaMax: 0, atrasoMax: 0, espectadoresMax: 0, perdaMax: 0, chaves: 0 };
+  foraDoJogo = false;
+  foraDoJogoNoIntervalo = false;
+  summary = { inicio: Date.now(), fpsAlvo, n: 0, foraDoJogo: 0, captura: 0, nCaptura: 0, codificado: 0, abaixo: 0, kbps: 0, cpuLimitado: 0, sistemaCpu: 0, sistemaMax: 0, atrasoMax: 0, espectadoresMax: 0, perdaMax: 0, chaves: 0 };
   app.getAppMetrics(); // a 1ª leitura de CPU sempre vem zerada
   loopDelay.reset();
   loopDelay.enable();
@@ -289,12 +299,14 @@ function startPerf(r: Relay) {
     const now = Date.now();
     const app_ = encoderReport(Math.max(0.001, (now - lastAt) / 1000));
     lastAt = now;
+    const fora = foraDoJogoNoIntervalo;
+    foraDoJogoNoIntervalo = foraDoJogo;
     void r
       .perfReport()
       .then((rep) => {
         if (relay !== r) return;
-        log('perf', { pc, cpu, atrasoMs, app: app_, ...rep });
-        addToSummary(pc.cpuPct, atrasoMs.max, app_, rep);
+        log('perf', { pc, cpu, atrasoMs, app: app_, ...(fora ? { foraDoJogo: true } : {}), ...rep });
+        addToSummary(pc.cpuPct, atrasoMs.max, app_, rep, fora);
       })
       .catch(() => {});
   }, PERF_MS);
@@ -316,6 +328,8 @@ let summary: {
   inicio: number;
   fpsAlvo: number;
   n: number;
+  /** Intervalos (parte ou todo) fora do jogo: não entram nas médias de FPS/taxa. */
+  foraDoJogo: number;
   captura: number;
   nCaptura: number;
   codificado: number;
@@ -330,9 +344,16 @@ let summary: {
   chaves: number;
 } | null = null;
 
-function addToSummary(sistemaCpu: number | null, atrasoMax: number, a: Record<string, unknown> | null, rep: Record<string, unknown>) {
+function addToSummary(sistemaCpu: number | null, atrasoMax: number, a: Record<string, unknown> | null, rep: Record<string, unknown>, fora = false) {
   const s = summary;
   if (!s || !a || typeof a.codificadoFps !== 'number') return; // primeira leitura ou sem vídeo
+  s.atrasoMax = Math.max(s.atrasoMax, atrasoMax);
+  const viewers = (rep.espectadores as Array<Record<string, unknown>>) ?? [];
+  s.espectadoresMax = Math.max(s.espectadoresMax, viewers.length);
+  if (fora) {
+    s.foraDoJogo++; // codificador parado de propósito: não conta como FPS baixo
+    return;
+  }
   s.n++;
   if (typeof a.capturaFps === 'number') {
     s.captura += a.capturaFps;
@@ -347,9 +368,6 @@ function addToSummary(sistemaCpu: number | null, atrasoMax: number, a: Record<st
     s.sistemaCpu += sistemaCpu;
     s.sistemaMax = Math.max(s.sistemaMax, sistemaCpu);
   }
-  s.atrasoMax = Math.max(s.atrasoMax, atrasoMax);
-  const viewers = (rep.espectadores as Array<Record<string, unknown>>) ?? [];
-  s.espectadoresMax = Math.max(s.espectadoresMax, viewers.length);
   for (const v of viewers) if (typeof v.perdaPct === 'number') s.perdaMax = Math.max(s.perdaMax, v.perdaPct);
 }
 
@@ -370,6 +388,8 @@ function stopPerf() {
     codificadoFpsMedio: avg(s.codificado, s.n),
     // % dos intervalos de 10 s com FPS codificado abaixo de 85% do alvo
     tempoComFpsBaixoPct: s.n ? Math.round((s.abaixo / s.n) * 100) : null,
+    // % dos intervalos com "Só o jogo" segurando o vídeo (janela ativa não era o jogo)
+    tempoForaDoJogoPct: s.n + s.foraDoJogo ? Math.round((s.foraDoJogo / (s.n + s.foraDoJogo)) * 100) : null,
     kbpsMedio: avg(s.kbps, s.n),
     codificadorLimitadoPorCpuPct: avg(s.cpuLimitado, s.n),
     cpuDoPcMedia: avg(s.sistemaCpu, s.n),
@@ -927,7 +947,7 @@ function handle(channel: string, fn: Handler) {
   });
 }
 /** Eventos que a janela do app pode gravar no log. */
-const RENDERER_EVENTS = new Set(['captura-iniciada', 'captura-mudou', 'captura-parada', 'captura-ritmo', 'codificador', 'codificador-adaptacao', 'taxa-rede', 'aviso']);
+const RENDERER_EVENTS = new Set(['captura-iniciada', 'captura-mudou', 'captura-parada', 'captura-ritmo', 'codificador', 'codificador-adaptacao', 'taxa-rede', 'aviso', 'fora-do-jogo', 'no-jogo']);
 /** Só um nível, chaves curtas, números/booleanos e textos curtos (nada de objetos arbitrários no log). */
 function sanitizeLogData(raw: unknown): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -967,6 +987,10 @@ function registerIpc() {
   // Eventos da janela do app (captura, codificador, avisos): só nomes conhecidos e valores simples
   ipcMain.on('log:event', (e, event: unknown, data: unknown) => {
     if (!trusted(e) || typeof event !== 'string' || !RENDERER_EVENTS.has(event)) return;
+    if (event === 'fora-do-jogo' || event === 'no-jogo') {
+      foraDoJogo = event === 'fora-do-jogo';
+      if (foraDoJogo) foraDoJogoNoIntervalo = true;
+    }
     log(event, sanitizeLogData(data));
   });
   ipcMain.on('perf:encoder', (e, raw: unknown) => {

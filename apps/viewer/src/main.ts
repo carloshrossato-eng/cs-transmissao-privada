@@ -633,6 +633,24 @@ let controlDc: RTCDataChannel | null = null;
 let statsTicks = 0;
 let presentedFrames = -1;
 
+/**
+ * Tempo total (ms) com a aba oculta/minimizada. Oculta, o navegador não desenha o vídeo: o
+ * "mostrado" fica em 0 e, ao voltar, os quadros acumulados entram de uma vez (dava 100–700 FPS).
+ * Com isto o app sabe quais relatórios pegaram a aba oculta e não os conta como FPS mostrado.
+ */
+let hiddenMs = 0;
+let hiddenSince = document.hidden ? performance.now() : -1;
+document.addEventListener('visibilitychange', () => {
+  const now = performance.now();
+  if (document.hidden) {
+    if (hiddenSince < 0) hiddenSince = now;
+  } else if (hiddenSince >= 0) {
+    hiddenMs += now - hiddenSince;
+    hiddenSince = -1;
+  }
+});
+const hiddenTotalMs = () => Math.round(hiddenMs + (hiddenSince >= 0 ? performance.now() - hiddenSince : 0));
+
 /** App da TV Box (marca no user agent): sem barra nem painel na tela, então não mede nada. */
 const TV_APP = /CSTransmissaoTV\//.test(navigator.userAgent);
 // estilos do modo TV ficam no viewer.css (o CSP da página bloqueia <style> injetado pelo app)
@@ -673,6 +691,7 @@ function reportPlayback(rep: RTCStatsReport) {
         ifd: n(s.totalInterFrameDelay),
         ifd2: n(s.totalSquaredInterFrameDelay),
         pres: presentedFrames,
+        hid: hiddenTotalMs(),
       }),
     );
   } catch {
